@@ -60,13 +60,16 @@ src/
 │   │   ├── layout.tsx # Auth check, redirects if not onboarded (no masthead — per-page headers)
 │   │   ├── dashboard/ # Newspaper front page — status hub, build, back issues
 │   │   └── settings/  # Accordion settings (?open= deep linking from dashboard)
+│   ├── read/[token]/  # Private expiring web reader (SSR + batch-signed Storage images, no login required)
 │   └── api/
-│       ├── auth/      # OAuth callback routes (Supabase + Google)
-│       ├── feeds/validate/ # RSS feed URL validation (replaces FastAPI)
+│       ├── auth/      # OAuth callback routes (Supabase + Google) + email confirm
+│       ├── feeds/validate/ # RSS/JSON feed URL validation with per-hop SSRF redirect checks & CDATA support
+│       ├── read/[token]/open/ # POST bot-safe first-open beacon (tightens TTL to 24h)
 │       ├── opds/[token]/feed.xml/     # OPDS catalog feed (token-based auth)
 │       └── opds/[token]/download/[editionId]/ # EPUB download proxy
 ├── components/
 │   ├── ui/            # shadcn/ui primitives (button, card, input, etc.) + loading-dots.tsx
+│   ├── reader/        # Broadsheet Web Reader (`web-reader-client.tsx`, `expired-edition.tsx`)
 │   ├── settings/      # Settings section panels (sources, delivery, schedule, paper, account)
 │   ├── app-masthead.tsx      # Newspaper masthead (rendered by dashboard page, not layout)
 │   ├── dashboard-client.tsx  # Dashboard interactive UI (deep links to settings via ?open=)
@@ -79,10 +82,10 @@ src/
 │   ├── feed-chip-grid.tsx    # Chip grid with category/frequency filter bar, groupMode controlled by parent
 │   └── *.tsx          # Shared components (device-card, edition-card, etc.)
 ├── data/
-│   └── feed-catalog.yaml  # Curated feed catalog (~53 feeds, 21 categories, 3 bundles)
+│   └── feed-catalog.yaml  # Curated feed catalog (72 feeds, 18 categories, 3 bundles of 5 feeds each)
 ├── db/
 │   ├── index.ts       # Drizzle client (postgres-js driver)
-│   ├── schema.ts      # 4 tables: user_profiles, user_feeds, delivery_history, feed_stats
+│   ├── schema.ts      # 5 tables: user_profiles, user_feeds, delivery_history, feed_stats, web_editions
 │   └── migrations/    # SQL migrations (RLS policies, triggers)
 ├── hooks/
 │   └── use-onboarding-state.ts  # localStorage persistence for wizard
@@ -94,8 +97,10 @@ src/
 │   ├── constants.ts   # DEVICES, TIMEZONES, DELIVERY_TIMES, EDITION_ROLLOVER_HOUR, BUILD_MESSAGES, GOOGLE_DRIVE_DISABLED
 │   ├── edition-date.ts # Timezone-aware edition date (5 AM rollover), cutoff checks
 │   ├── feed-catalog.ts # Catalog loading + getAllCatalogFeedUrls() for orphan cleanup
+│   ├── feed-validator.ts # Manual-redirect SSRF-safe feed fetcher + RSS/Atom/WP/ESPN/JSON parser
 │   ├── opds.ts        # buildOpdsFeed() — pure OPDS Atom XML builder
-│   ├── reading-time.ts # Reading time helpers: getFrequencyLabel(), formatDailyReadTime(), totalSourceDailyOutput(), totalDailyArticles(), avgEstimatedReadMin(), formatChipReadTime(), hasAnyStats()
+│   ├── web-reader.ts  # Pure helpers for `/read/[token]` (token regex, expiry, placeholder replacement)
+│   ├── reading-time.ts # Reading time & source health helpers (effective extractable rate, weighted avg, health tooltips)
 │   ├── utils.ts       # cn() helper (clsx + tailwind-merge)
 │   └── supabase/
 │       ├── admin.ts   # Service role client (for deleteUser, storage cleanup)
@@ -113,12 +118,13 @@ src/
 
 ## Database Schema (Drizzle)
 
-4 tables (3 with RLS policies, 1 global):
+5 tables (4 with RLS policies, 1 global):
 
 - **user_profiles** — extends Supabase auth.users (newspaper settings, device, delivery config incl. `recipient_email`, Google Drive tokens, onboarding state)
-- **user_feeds** — user's RSS feeds (name, url, category, position), FK → user_profiles
-- **delivery_history** — build/delivery records (status, article count, sections JSON, EPUB storage path), FK → user_profiles
-- **feed_stats** — global per-feed-URL observed metrics (entry counts, freshness, word counts, extraction rates, rolling averages, 30-day history JSONB). No RLS — written by build script (service role), read by Drizzle (direct DB). Keyed by feed URL, not per-user
+- **user_feeds** — user's RSS/API feeds (name, url, category, position), FK → user_profiles
+- **delivery_history** — build/delivery records (status, article count, sections JSON, `article_urls` JSONB for 14d dedup, EPUB storage path, `resend_message_id`), FK → user_profiles
+- **web_editions** — private expiring web reader payloads (`delivery_id`, `user_id`, 64-hex `token`, `storage_prefix`, `image_paths`, `content_json`, `first_opened_at`, `expires_at`, `purged_at`), FK → `delivery_history` & `user_profiles` (CASCADE)
+- **feed_stats** — global per-feed-URL observed metrics (entry counts, freshness, word counts, extraction rates, rolling averages, 30-day history JSONB, plus health columns `extractable_per_day`, `extraction_rate`, `consecutive_zero_days`, `health_status`, `last_error`). No RLS — written by build/health scripts (service role), read by Drizzle (direct DB)
 
 Auto-triggers: `on_auth_user_created` → creates profile row, `updated_at` auto-update.
 
@@ -148,6 +154,7 @@ Partial unique index: `idx_delivery_unique_edition` on `(user_id, edition_date) 
 - **Per-page headers**: AppMasthead is rendered by dashboard (not shared layout), shows user email next to sign out. Settings has its own compact header with back link + sign out
 - **Account management**: `account.ts` server actions use admin client (`lib/supabase/admin.ts`) with service role key for `changePassword()` (verifies current password via `signInWithPassword`, then admin update) and `deleteAccount()` (deletes profile first → cleans Storage → deletes auth user — profile-first order ensures credentials are cleaned even if auth deletion fails). Google OAuth users cannot change password
 - **Send to device**: File System Access API (`showDirectoryPicker`) lets Chrome/Edge users save EPUBs directly to a USB-mounted e-reader folder. Handle persisted in IndexedDB. Falls back to regular download on unsupported browsers. See `src/lib/download-epub.ts`
+- **Web Reader (`"web"` delivery & `/read/[token]`)**: First-class delivery method (`"web"` in `DeliveryMethod`, default for `"other"` / "Phone, Tablet & Web", also offered on Kobo and reMarkable). `/read/[token]` and `/api/read/[token]/open` bypass auth in `proxy.ts` and enforce `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex, nofollow, noarchive`, and `Cache-Control: private, no-store` via `next.config.ts`. SSR batch-signs image URLs from private `web-editions` Storage bucket once; client fires a visibility-gated 1.5s `POST /api/read/[token]/open` beacon to tighten expiry to 24h without bots burning the link. `delivery-history.ts` left-joins `web_editions` metadata (excluding `contentJson`) for dashboard "Read today's paper" CTAs. `deleteAccount()` captures and removes `web-editions` Storage images before cascade-deleting the profile.
 - **Wireless sync (KOReader)**: First-class delivery method (`"koreader"` in `DeliveryMethod` union). Per-user OPDS feed with token-based auth (256-bit `crypto.randomBytes`, 90-day expiry). `/api/opds/[token]/feed.xml` returns Atom XML; `/api/opds/[token]/download/[editionId]` proxies EPUB from Storage. Token auto-generated when user selects "Wireless sync" (`enableOpdsSync()` via `useEffect`, idempotent — auto-regenerates if expired). `regenerateOpdsUrl()` is immediate action. `Referrer-Policy: no-referrer` on all OPDS responses. Device-specific setup instructions (Kobo, reMarkable, Kindle, Other) with links to external KOReader installation guides. Build pipeline treats like `"local"` (skip deliver phase). See `src/lib/opds.ts`, `src/actions/opds.ts`
 
 ## Design System

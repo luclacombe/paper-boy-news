@@ -4,7 +4,14 @@ import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { toast } from "sonner";
-import { Settings, ChevronRight, ChevronDown, Download, Usb } from "lucide-react";
+import {
+  Settings,
+  ChevronRight,
+  ChevronDown,
+  Download,
+  Usb,
+  BookOpen,
+} from "lucide-react";
 import { getItNow } from "@/actions/build";
 import { getGoogleAuthUrl } from "@/actions/google-oauth";
 import {
@@ -22,6 +29,10 @@ import {
   getReadySentence,
   getEarlyDeliveryDescription,
 } from "@/lib/next-delivery";
+import {
+  isWebEditionExpired,
+  formatExpiryCountdown,
+} from "@/lib/web-reader";
 import { BuildProgress } from "@/components/build-progress";
 import { Button } from "@/components/ui/button";
 import { LoadingDots } from "@/components/ui/loading-dots";
@@ -35,7 +46,7 @@ import type {
   SectionSummary,
 } from "@/types";
 
-// ─── Date helper (exported for testing) ──────────────────────────
+// ─── Date & web-edition helpers (exported for testing) ───────────
 
 /**
  * Format an ISO "YYYY-MM-DD" edition date without UTC-midnight off-by-one drift
@@ -51,6 +62,27 @@ export function formatEditionDate(
     : new Date(trimmed);
   if (Number.isNaN(date.getTime())) return dateStr;
   return date.toLocaleDateString("en-US", options);
+}
+
+/** Whether a delivery record or build result has a live, readable Web Edition link. */
+export function isWebEditionReadable(
+  record:
+    | {
+        webToken?: string | null;
+        webExpiresAt?: string | null;
+        webPurgedAt?: string | null;
+      }
+    | null
+    | undefined,
+  now: Date = new Date()
+): boolean {
+  if (!record?.webToken) return false;
+  if (record.webPurgedAt) return false;
+  if (!record.webExpiresAt) return true;
+  return !isWebEditionExpired(
+    { expiresAt: record.webExpiresAt, purgedAt: null },
+    now
+  );
 }
 
 // ─── State machine ───────────────────────────────────────────────
@@ -205,6 +237,9 @@ export function DashboardClient({
         fileSize: todaysEdition.fileSize,
         fileSizeBytes: todaysEdition.fileSizeBytes,
         epubStoragePath: todaysEdition.epubStoragePath,
+        webToken: todaysEdition.webToken ?? null,
+        webExpiresAt: todaysEdition.webExpiresAt ?? null,
+        webPurgedAt: todaysEdition.webPurgedAt ?? null,
         error: null,
       });
       setFetchedAt(new Date());
@@ -326,6 +361,7 @@ export function DashboardClient({
   const nextSentence = getNextDeliverySentence(config);
   const isDownloadMethod = config.deliveryMethod === "local";
   const isKoreader = config.deliveryMethod === "koreader";
+  const isWebMethod = config.deliveryMethod === "web";
   const isPullMethod = isDownloadMethod || isKoreader;
 
   // Exclude today's edition from the Past editions list so it isn't duplicated
@@ -340,8 +376,8 @@ export function DashboardClient({
     history.length
   );
 
-  // Should we show the schedule nudge? Only for auto-delivery users
-  // who fetched 30+ minutes before their scheduled delivery time.
+  // Should we show the schedule nudge? Only for push-delivery users
+  // who fetched before their scheduled delivery time.
   const showScheduleNudge =
     fetchedAt !== null && !isPullMethod && isBeforeDelivery;
 
@@ -381,70 +417,93 @@ export function DashboardClient({
             </span>
           </summary>
           <div className="mt-1">
-            {pastHistory.slice(0, 5).map((record) => (
-              <div
-                key={record.id}
-                className="flex items-center justify-between border-b border-rule-gray py-2"
-              >
-                <div className="flex items-center gap-3">
-                  <span className="font-headline text-sm text-ink">
-                    {formatEditionDate(record.editionDate, {
-                      weekday: "short",
-                      month: "short",
-                      day: "numeric",
-                    })}
-                  </span>
-                  <span
-                    className={`font-mono text-[10px] ${
-                      record.status === "delivered"
-                        ? "text-delivered"
+            {pastHistory.slice(0, 5).map((record) => {
+              const readableWeb = isWebEditionReadable(record);
+              const expiredWeb =
+                !readableWeb &&
+                (!!record.webToken || record.deliveryMethod === "web") &&
+                (record.status === "delivered" || record.status === "built");
+              return (
+                <div
+                  key={record.id}
+                  className="flex items-center justify-between border-b border-rule-gray py-2"
+                >
+                  <div className="flex items-center gap-3">
+                    <span className="font-headline text-sm text-ink">
+                      {formatEditionDate(record.editionDate, {
+                        weekday: "short",
+                        month: "short",
+                        day: "numeric",
+                      })}
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] ${
+                        record.status === "delivered"
+                          ? "text-delivered"
+                          : record.status === "failed"
+                            ? "text-edition-red"
+                            : record.status === "empty"
+                              ? "text-caption"
+                              : "text-building"
+                      }`}
+                    >
+                      {record.status === "delivered"
+                        ? "Delivered"
                         : record.status === "failed"
-                          ? "text-edition-red"
-                          : record.status === "empty"
-                            ? "text-caption"
-                            : "text-building"
-                    }`}
-                  >
-                    {record.status === "delivered"
-                      ? "Delivered"
-                      : record.status === "failed"
-                        ? "Failed"
-                        : record.status === "built"
-                          ? "Ready"
-                          : record.status === "empty"
-                            ? "Empty"
-                            : "Building"}
-                  </span>
-                  <span className="font-mono text-[10px] text-caption">
-                    {record.articleCount} articles
-                  </span>
+                          ? "Failed"
+                          : record.status === "built"
+                            ? "Ready"
+                            : record.status === "empty"
+                              ? "Empty"
+                              : "Building"}
+                    </span>
+                    <span className="font-mono text-[10px] text-caption">
+                      {record.articleCount} articles
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    {readableWeb && record.webToken && (
+                      <Link
+                        href={`/read/${record.webToken}`}
+                        className="font-mono text-[11px] font-semibold text-ink underline hover:text-caption"
+                      >
+                        Read
+                      </Link>
+                    )}
+                    {expiredWeb && (
+                      <span className="font-mono text-[10px] text-caption">
+                        Link expired
+                      </span>
+                    )}
+                    {record.epubStoragePath &&
+                      (record.status === "delivered" ||
+                        record.status === "built") &&
+                      (deviceFolderName ? (
+                        <button
+                          onClick={() =>
+                            handleSendToDevice(
+                              record.epubStoragePath!,
+                              record.editionDate
+                            )
+                          }
+                          className="flex items-center gap-1 text-caption hover:text-ink"
+                          title="Send to device"
+                        >
+                          <Usb className="h-3.5 w-3.5" />
+                        </button>
+                      ) : (
+                        <button
+                          onClick={() => handleDownload(record)}
+                          className="text-caption hover:text-ink"
+                          title="Download EPUB"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </button>
+                      ))}
+                  </div>
                 </div>
-                {record.epubStoragePath && (record.status === "delivered" || record.status === "built") && (
-                  deviceFolderName ? (
-                    <button
-                      onClick={() =>
-                        handleSendToDevice(
-                          record.epubStoragePath!,
-                          record.editionDate
-                        )
-                      }
-                      className="flex items-center gap-1 text-caption hover:text-ink"
-                      title="Send to device"
-                    >
-                      <Usb className="h-3.5 w-3.5" />
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => handleDownload(record)}
-                      className="text-caption hover:text-ink"
-                      title="Download EPUB"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                    </button>
-                  )
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </details>
       )}
@@ -613,9 +672,13 @@ export function DashboardClient({
       deliveryDesc = `will be delivered to your ${deviceLabel} via Google Drive at ${timeLabel}`;
     } else if (config.deliveryMethod === "email") {
       deliveryDesc = `will be emailed to you at ${timeLabel}`;
+    } else if (config.deliveryMethod === "web") {
+      deliveryDesc = `will be emailed as a web reading link at ${timeLabel}`;
     } else if (config.deliveryMethod === "koreader") {
       deliveryDesc = `will be available via wireless sync at ${timeLabel}`;
     }
+
+    const readableWeb = isWebEditionReadable(edition);
 
     return (
       <div className="newsprint-card overflow-hidden border border-rule-gray border-l-4 border-l-building bg-card">
@@ -636,10 +699,24 @@ export function DashboardClient({
         </div>
         <div className="border-t border-rule-gray px-5 py-3">
           <div className="flex flex-wrap items-center gap-3">
+            {readableWeb && edition.webToken && (
+              <Link
+                href={`/read/${edition.webToken}`}
+                className="letterpress inline-flex items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-sm font-semibold text-newsprint hover:bg-ink/90"
+              >
+                <BookOpen className="h-4 w-4" />
+                Read today&rsquo;s paper
+              </Link>
+            )}
             <Button
               onClick={handleGetItNow}
               size="sm"
-              className="letterpress bg-ink text-sm text-newsprint hover:bg-ink/90"
+              variant={readableWeb ? "outline" : "default"}
+              className={
+                readableWeb
+                  ? "text-sm"
+                  : "letterpress bg-ink text-sm text-newsprint hover:bg-ink/90"
+              }
             >
               Deliver now
             </Button>
@@ -668,6 +745,11 @@ export function DashboardClient({
               )
             )}
           </div>
+          {readableWeb && edition.webExpiresAt && (
+            <p className="mt-2 font-mono text-[11px] text-caption">
+              {formatExpiryCountdown(edition.webExpiresAt, false)}
+            </p>
+          )}
         </div>
         {renderHeadlinesPreview(edition.sections)}
         {renderScheduleFooter()}
@@ -797,6 +879,67 @@ export function DashboardClient({
   function renderFetchedEarly() {
     if (!earlyResult) return null;
 
+    const webSource = earlyResult.webToken ? earlyResult : todaysEdition;
+    const readableWeb = isWebEditionReadable(webSource);
+
+    if (readableWeb && webSource?.webToken) {
+      return (
+        <div className="newsprint-card overflow-hidden border border-rule-gray border-l-4 border-l-delivered bg-card">
+          <div className="px-5 pt-5 pb-4">
+            <p className="font-headline text-lg font-bold text-ink">
+              {isWebMethod
+                ? "Your paper is ready to read"
+                : `Your paper was ${pastTense}`}
+            </p>
+            <p className="mt-1 font-body text-sm text-caption">
+              {earlyResult.totalArticles} articles from{" "}
+              {earlyResult.sections.length} sources
+            </p>
+          </div>
+          <div className="border-t border-rule-gray px-5 py-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <Link
+                href={`/read/${webSource.webToken}`}
+                className="letterpress inline-flex items-center gap-2 rounded-md bg-ink px-4 py-2 text-sm font-semibold text-newsprint hover:bg-ink/90"
+              >
+                <BookOpen className="h-4 w-4" />
+                Read today&rsquo;s paper
+              </Link>
+              {earlyResult.epubStoragePath && (
+                <button
+                  onClick={() => handleDownloadResult(earlyResult)}
+                  className="flex items-center gap-1.5 font-body text-xs text-caption hover:text-ink"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download EPUB
+                </button>
+              )}
+            </div>
+            <p className="mt-2 font-mono text-[11px] text-caption">
+              {webSource.webExpiresAt
+                ? formatExpiryCountdown(webSource.webExpiresAt, false)
+                : "Private link · expires 24h after opening"}
+            </p>
+          </div>
+          {renderHeadlinesPreview(earlyResult.sections)}
+          {showScheduleNudge && (
+            <div className="border-t border-rule-gray px-5 py-3">
+              <p className="font-body text-xs text-caption">
+                Want it this early every day?{" "}
+                <Link
+                  href="/settings?open=schedule"
+                  className="font-semibold text-ink underline hover:text-caption"
+                >
+                  Update your schedule
+                </Link>
+              </p>
+            </div>
+          )}
+          {renderScheduleFooter()}
+        </div>
+      );
+    }
+
     if (isDownloadMethod) {
       return (
         <div className="newsprint-card overflow-hidden border border-rule-gray border-l-4 border-l-delivered bg-card">
@@ -893,7 +1036,7 @@ export function DashboardClient({
       );
     }
 
-    // Auto-delivery (Drive/email)
+    // Auto-delivery (Drive/email/web without live token)
     return (
       <div className="newsprint-card overflow-hidden border border-rule-gray border-l-4 border-l-delivered bg-card">
         <div className="px-5 pt-5 pb-4">
@@ -954,11 +1097,58 @@ export function DashboardClient({
 
   function renderDelivered() {
     const edition = todaysEdition!;
+    const readableWeb = isWebEditionReadable(edition);
     const formattedDate = formatEditionDate(edition.editionDate, {
       weekday: "long",
       month: "long",
       day: "numeric",
     });
+
+    if (readableWeb && edition.webToken) {
+      return (
+        <div className="newsprint-card overflow-hidden border border-rule-gray border-l-4 border-l-delivered bg-card">
+          <div className="px-5 pt-5 pb-4">
+            <p className="font-headline text-lg font-bold text-ink">
+              {isWebMethod
+                ? "Your morning paper is ready to read"
+                : `Your morning paper was ${pastTense}`}
+            </p>
+            <p className="mt-1 font-body text-sm text-caption">
+              {`${edition.articleCount} articles from ${edition.sourceCount} sources · ${formattedDate}`}
+            </p>
+          </div>
+
+          <div className="border-t border-rule-gray px-5 py-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <Link
+                href={`/read/${edition.webToken}`}
+                className="letterpress inline-flex items-center gap-2 rounded-md bg-ink px-4 py-2 text-sm font-semibold text-newsprint hover:bg-ink/90"
+              >
+                <BookOpen className="h-4 w-4" />
+                Read today&rsquo;s paper
+              </Link>
+              {edition.epubStoragePath && (
+                <button
+                  onClick={() => handleDownload(edition)}
+                  className="flex items-center gap-1.5 font-body text-xs text-caption hover:text-ink"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download EPUB
+                </button>
+              )}
+            </div>
+            <p className="mt-2 font-mono text-[11px] text-caption">
+              {edition.webExpiresAt
+                ? formatExpiryCountdown(edition.webExpiresAt, false)
+                : "Private link · expires 24h after opening"}
+            </p>
+          </div>
+
+          {renderHeadlinesPreview(edition.sections)}
+          {renderScheduleFooter()}
+        </div>
+      );
+    }
 
     if (isDownloadMethod) {
       return (
@@ -1056,7 +1246,10 @@ export function DashboardClient({
       );
     }
 
-    // Auto-delivery
+    // Auto-delivery (Drive, email, or expired web edition)
+    const webExpired =
+      (isWebMethod || edition.deliveryMethod === "web") && !readableWeb;
+
     return (
       <div className="newsprint-card overflow-hidden border border-rule-gray border-l-4 border-l-delivered bg-card">
         <div className="px-5 pt-5 pb-4">
@@ -1066,6 +1259,11 @@ export function DashboardClient({
           <p className="mt-1 font-body text-sm text-caption">
             {`${edition.articleCount} articles from ${edition.sourceCount} sources · ${formattedDate}`}
           </p>
+          {webExpired && (
+            <p className="mt-2 font-mono text-xs text-caption">
+              Today&rsquo;s web reading link has expired.
+            </p>
+          )}
         </div>
 
         {edition.epubStoragePath && (

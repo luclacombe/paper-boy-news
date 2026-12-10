@@ -87,10 +87,34 @@ export function getDeliverySummary(
     DEVICES.find((d) => d.value === device)?.label ?? device;
 
   const methodLabels: Record<string, Record<DeliveryMethod, string>> = {
-    kindle: { email: "Send-to-Kindle", local: "Download", google_drive: "Google Drive", koreader: "Wireless sync" },
-    kobo: { email: "Email", local: "Download", google_drive: "Google Drive", koreader: "Wireless sync" },
-    remarkable: { email: "Email", local: "Download", google_drive: "Google Drive", koreader: "Wireless sync" },
-    other: { email: "Email", local: "Download", google_drive: "Google Drive", koreader: "Wireless sync" },
+    kindle: {
+      email: "Send-to-Kindle",
+      local: "Download",
+      google_drive: "Google Drive",
+      koreader: "Wireless sync",
+      web: "Web Reader",
+    },
+    kobo: {
+      email: "Email",
+      local: "Download",
+      google_drive: "Google Drive",
+      koreader: "Wireless sync",
+      web: "Web Reader",
+    },
+    remarkable: {
+      email: "Email",
+      local: "Download",
+      google_drive: "Google Drive",
+      koreader: "Wireless sync",
+      web: "Web Reader",
+    },
+    other: {
+      email: "Email",
+      local: "Download",
+      google_drive: "Google Drive",
+      koreader: "Wireless sync",
+      web: "Web Reader",
+    },
   };
 
   const methodLabel = methodLabels[device]?.[method] ?? method;

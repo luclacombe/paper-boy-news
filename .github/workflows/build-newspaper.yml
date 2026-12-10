@@ -63,19 +63,26 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
-          TIMEZONES=$(curl -s \
-            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
-            -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
-            "$SUPABASE_URL/rest/v1/user_profiles?onboarding_complete=eq.true&select=timezone" \
-            | jq -r '.[].timezone')
           NEED_BUILD=false
-          for TZ_NAME in $TIMEZONES; do
-            HOUR=$(TZ="$TZ_NAME" date +%-H)
-            if [ "$HOUR" -lt 5 ]; then
-              NEED_BUILD=true
-              break
-            fi
-          done
+          UTC_HOUR=$(date -u +%-H)
+          if [ "$UTC_HOUR" -eq 3 ]; then
+            # Always run the 03:45 UTC daily window so storage cleanup executes
+            # at least once every 24h even when no user is in midnight–5 AM local time.
+            NEED_BUILD=true
+          else
+            TIMEZONES=$(curl -s \
+              -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+              -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+              "$SUPABASE_URL/rest/v1/user_profiles?onboarding_complete=eq.true&select=timezone" \
+              | jq -r '.[].timezone')
+            for TZ_NAME in $TIMEZONES; do
+              HOUR=$(TZ="$TZ_NAME" date +%-H)
+              if [ "$HOUR" -lt 5 ]; then
+                NEED_BUILD=true
+                break
+              fi
+            done
+          fi
           echo "needed=$NEED_BUILD" >> $GITHUB_OUTPUT
 
       - name: Validate record_id format (on-demand only)
@@ -141,6 +148,7 @@ jobs:
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           ADMIN_ALERT_EMAIL: ${{ secrets.ADMIN_ALERT_EMAIL }}
+          WEB_APP_URL: https://www.paper-boy-news.com
           BUILD_RECORD_ID: ${{ github.event.client_payload.record_id }}
           BUILD_MODE: ${{ env.BUILD_MODE }}
           PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}

@@ -1,7 +1,12 @@
 // === Device & Delivery Types ===
 
 export type Device = "kobo" | "kindle" | "remarkable" | "other";
-export type DeliveryMethod = "local" | "google_drive" | "email" | "koreader";
+export type DeliveryMethod =
+  | "local"
+  | "google_drive"
+  | "email"
+  | "koreader"
+  | "web";
 export type FeedHealthStatus =
   | "healthy"
   | "quiet"
@@ -76,6 +81,9 @@ export interface DeliveryRecord {
   resendMessageId: string | null;
   sections: SectionSummary[] | null;
   createdAt: string;
+  webToken?: string | null;
+  webExpiresAt?: string | null;
+  webPurgedAt?: string | null;
 }
 
 // === Build Types ===
@@ -94,6 +102,9 @@ export interface BuildResult {
   fileSize: string;
   fileSizeBytes: number;
   epubStoragePath: string | null;
+  webToken?: string | null;
+  webExpiresAt?: string | null;
+  webPurgedAt?: string | null;
   error: string | null;
 }
 

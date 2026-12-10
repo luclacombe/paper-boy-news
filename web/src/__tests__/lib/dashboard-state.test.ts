@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   getDashboardState,
   formatEditionDate,
+  isWebEditionReadable,
 } from "@/components/dashboard-client";
 import {
   getDeliveryPastTense,
@@ -223,8 +224,49 @@ describe("formatEditionDate (Americas timezone off-by-one fix)", () => {
   });
 });
 
-describe("next-delivery copy for koreader", () => {
-  const KO_CONFIG: UserConfig = {
+describe("isWebEditionReadable", () => {
+  const now = new Date("2026-06-01T12:00:00Z");
+
+  it("returns true for live non-expired web token", () => {
+    expect(
+      isWebEditionReadable(
+        {
+          webToken: "a".repeat(64),
+          webExpiresAt: "2026-06-02T12:00:00Z",
+          webPurgedAt: null,
+        },
+        now
+      )
+    ).toBe(true);
+  });
+
+  it("returns false when expired, purged, or missing token", () => {
+    expect(
+      isWebEditionReadable(
+        {
+          webToken: "a".repeat(64),
+          webExpiresAt: "2026-06-01T11:00:00Z",
+          webPurgedAt: null,
+        },
+        now
+      )
+    ).toBe(false);
+    expect(
+      isWebEditionReadable(
+        {
+          webToken: "a".repeat(64),
+          webExpiresAt: "2026-06-02T12:00:00Z",
+          webPurgedAt: "2026-06-01T10:00:00Z",
+        },
+        now
+      )
+    ).toBe(false);
+    expect(isWebEditionReadable({ webToken: null }, now)).toBe(false);
+  });
+});
+
+describe("next-delivery copy for web and koreader", () => {
+  const BASE_CONFIG: UserConfig = {
     id: "1",
     authId: "auth-1",
     title: "The Morning Paper",
@@ -232,8 +274,8 @@ describe("next-delivery copy for koreader", () => {
     totalArticleBudget: 7,
     readingTime: "20 min",
     includeImages: true,
-    device: "kobo",
-    deliveryMethod: "koreader",
+    device: "other",
+    deliveryMethod: "web",
     googleDriveFolder: "Paper Boy News",
     recipientEmail: "",
     deliveryTime: "07:00",
@@ -246,12 +288,28 @@ describe("next-delivery copy for koreader", () => {
     updatedAt: "2026-01-01T00:00:00Z",
   };
 
+  it("returns web reader copy across all 5 helpers", () => {
+    expect(getDeliveryPastTense(BASE_CONFIG)).toBe(
+      "emailed as a web reading link"
+    );
+    expect(getNextDeliverySentence(BASE_CONFIG)).toContain("web edition link");
+    expect(getPreBuildSentence(BASE_CONFIG, true)).toContain("web edition link");
+    expect(getPreBuildSentence(BASE_CONFIG, false)).toContain("web edition link");
+    expect(getReadySentence(BASE_CONFIG)).toContain("web edition link");
+    expect(getEarlyDeliveryDescription(BASE_CONFIG)).toContain("web edition link");
+  });
+
   it("returns wireless sync copy (never 'download') for koreader", () => {
-    expect(getDeliveryPastTense(KO_CONFIG)).toBe("available via wireless sync");
-    expect(getNextDeliverySentence(KO_CONFIG)).toContain("wireless sync");
-    expect(getPreBuildSentence(KO_CONFIG, true)).toContain("wireless sync");
-    expect(getPreBuildSentence(KO_CONFIG, false)).toContain("wireless sync");
-    expect(getReadySentence(KO_CONFIG)).toContain("wireless sync");
-    expect(getEarlyDeliveryDescription(KO_CONFIG)).toContain("wireless sync");
+    const koConfig: UserConfig = {
+      ...BASE_CONFIG,
+      device: "kobo",
+      deliveryMethod: "koreader",
+    };
+    expect(getDeliveryPastTense(koConfig)).toBe("available via wireless sync");
+    expect(getNextDeliverySentence(koConfig)).toContain("wireless sync");
+    expect(getPreBuildSentence(koConfig, true)).toContain("wireless sync");
+    expect(getPreBuildSentence(koConfig, false)).toContain("wireless sync");
+    expect(getReadySentence(koConfig)).toContain("wireless sync");
+    expect(getEarlyDeliveryDescription(koConfig)).toContain("wireless sync");
   });
 });

@@ -11,14 +11,21 @@ vi.mock("@/lib/auth", () => ({
 const mockDbRows: unknown[] = [];
 const mockInsertValues = vi.fn().mockResolvedValue(undefined);
 const mockCountResult = [{ value: 0 }];
+const mockSelectSpy = vi.fn();
+const mockLeftJoinSpy = vi.fn();
 
 vi.mock("@/db", () => ({
   db: {
-    select: vi.fn().mockImplementation((fields?: unknown) => ({
-      from: vi.fn().mockReturnValue({
+    select: vi.fn().mockImplementation((fields?: unknown) => {
+      mockSelectSpy(fields);
+      const makeWhereChain = () => ({
         where: vi.fn().mockImplementation(() => {
           // If selecting count, return count result
-          if (fields && typeof fields === "object" && "value" in (fields as Record<string, unknown>)) {
+          if (
+            fields &&
+            typeof fields === "object" &&
+            "value" in (fields as Record<string, unknown>)
+          ) {
             return mockCountResult;
           }
           return {
@@ -27,8 +34,17 @@ vi.mock("@/db", () => ({
             }),
           };
         }),
-      }),
-    })),
+      });
+      return {
+        from: vi.fn().mockReturnValue({
+          ...makeWhereChain(),
+          leftJoin: vi.fn().mockImplementation((...args: unknown[]) => {
+            mockLeftJoinSpy(...args);
+            return makeWhereChain();
+          }),
+        }),
+      };
+    }),
     insert: vi.fn().mockReturnValue({
       values: mockInsertValues,
     }),
@@ -68,7 +84,7 @@ describe("getDeliveryHistory", () => {
     expect(result).toEqual([]);
   });
 
-  it("returns mapped records for authenticated user", async () => {
+  it("returns mapped records for authenticated user (resilient to rows without webEditions)", async () => {
     mockGetUserProfile.mockResolvedValue(FAKE_PROFILE);
     mockDbRows.push(FAKE_HISTORY_ROW);
     const { getDeliveryHistory } = await import("@/actions/delivery-history");
@@ -77,6 +93,31 @@ describe("getDeliveryHistory", () => {
     expect(result[0].status).toBe("delivered");
     expect(result[0].articleCount).toBe(12);
     expect(result[0].createdAt).toBe("2025-01-15T00:00:00.000Z");
+    expect(result[0].webToken).toBeNull();
+    expect(result[0].webExpiresAt).toBeNull();
+    expect(result[0].webPurgedAt).toBeNull();
+    expect(mockLeftJoinSpy).toHaveBeenCalled();
+
+    // Ensure contentJson is NEVER selected from web_editions
+    const selectedFields = mockSelectSpy.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(selectedFields).toBeDefined();
+    expect(selectedFields).not.toHaveProperty("contentJson");
+  });
+
+  it("maps joined webEditions token, expiresAt, and purgedAt fields", async () => {
+    mockGetUserProfile.mockResolvedValue(FAKE_PROFILE);
+    mockDbRows.push({
+      ...FAKE_HISTORY_ROW,
+      deliveryMethod: "web",
+      webToken: "a".repeat(64),
+      webExpiresAt: new Date("2025-01-22T06:00:00.000Z"),
+      webPurgedAt: null,
+    });
+    const { getDeliveryHistory } = await import("@/actions/delivery-history");
+    const result = await getDeliveryHistory();
+    expect(result[0].webToken).toBe("a".repeat(64));
+    expect(result[0].webExpiresAt).toBe("2025-01-22T06:00:00.000Z");
+    expect(result[0].webPurgedAt).toBeNull();
   });
 });
 

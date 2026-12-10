@@ -99,6 +99,24 @@ describe("updateUserConfig", () => {
     expect(mockUpdate).not.toHaveBeenCalled();
   });
 
+  it("accepts 'web' delivery method and 'N min' readingTime format", async () => {
+    mockGetAuthUser.mockResolvedValue({ id: "auth-1" });
+    const { updateUserConfig } = await import("@/actions/user-config");
+    await updateUserConfig({
+      deliveryMethod: "web",
+      readingTime: "20 min",
+      totalArticleBudget: 7,
+    });
+
+    expect(mockSet).toHaveBeenCalledWith(
+      expect.objectContaining({
+        deliveryMethod: "web",
+        readingTime: "20 min",
+        totalArticleBudget: 7,
+      })
+    );
+  });
+
   it("rejects bare numeric readingTime without 'min' suffix", async () => {
     mockGetAuthUser.mockResolvedValue({ id: "auth-1" });
     const { updateUserConfig } = await import("@/actions/user-config");

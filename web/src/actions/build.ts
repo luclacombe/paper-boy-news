@@ -42,6 +42,9 @@ export async function getItNow(): Promise<BuildResult> {
       fileSize: existing.fileSize,
       fileSizeBytes: existing.fileSizeBytes,
       epubStoragePath: existing.epubStoragePath,
+      webToken: existing.webToken ?? null,
+      webExpiresAt: existing.webExpiresAt ?? null,
+      webPurgedAt: existing.webPurgedAt ?? null,
       error: null,
     };
   }
@@ -76,6 +79,9 @@ export async function getItNow(): Promise<BuildResult> {
       fileSize: existing.fileSize,
       fileSizeBytes: existing.fileSizeBytes,
       epubStoragePath: existing.epubStoragePath,
+      webToken: existing.webToken ?? null,
+      webExpiresAt: existing.webExpiresAt ?? null,
+      webPurgedAt: existing.webPurgedAt ?? null,
       error: null,
     };
   }

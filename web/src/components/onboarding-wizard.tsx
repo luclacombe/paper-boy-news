@@ -322,7 +322,7 @@ export function OnboardingWizard({
             Choose Your Device
           </h2>
           <p className="mt-1 font-body text-sm italic text-caption">
-            Which e-reader will you use?
+            Where will you read your paper?
           </p>
         </div>
 
@@ -757,6 +757,39 @@ export function OnboardingWizard({
                       </p>
                     </div>
                   </label>
+                  {m.value === "web" && (
+                    <div
+                      className={cn(
+                        "grid transition-[grid-template-rows] duration-300 ease-in-out",
+                        state.deliveryMethod === "web"
+                          ? "grid-rows-[1fr]"
+                          : "grid-rows-[0fr]"
+                      )}
+                    >
+                      <div className="overflow-hidden">
+                        <div className="space-y-2 px-0.5 pt-3 pb-0.5">
+                          <Label className="font-headline text-sm text-ink">
+                            Email Address{" "}
+                            <span className="font-body text-xs font-normal text-caption">
+                              (optional)
+                            </span>
+                          </Label>
+                          <Input
+                            type="email"
+                            value={state.recipientEmail}
+                            onChange={(e) =>
+                              update({ recipientEmail: e.target.value })
+                            }
+                            placeholder="you@example.com"
+                          />
+                          <p className="font-body text-xs text-caption">
+                            Defaults to your account email if left blank. Sent
+                            from <strong>delivery@paper-boy-news.com</strong>.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                   {m.value === "email" && (
                     <div className={cn(
                       "grid transition-[grid-template-rows] duration-300 ease-in-out",
@@ -924,7 +957,8 @@ export function OnboardingWizard({
         {/* Why create an account? */}
         <div className="newsprint-card overflow-hidden border border-rule-gray bg-card px-5 py-4 space-y-2.5">
           {((state.deliveryMethod === "google_drive" && !GOOGLE_DRIVE_DISABLED) ||
-            state.deliveryMethod === "email") && (
+            state.deliveryMethod === "email" ||
+            state.deliveryMethod === "web") && (
               <div className="flex items-start gap-2">
                 <span className="mt-0.5 font-display text-sm text-edition-red">
                   *

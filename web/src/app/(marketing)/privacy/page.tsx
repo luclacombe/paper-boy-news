@@ -78,6 +78,13 @@ export default function PrivacyPage() {
               <strong>Delivery history:</strong> a log of your past newspaper
               builds (date, status, article count, headlines)
             </li>
+            <li>
+              <strong>Temporary Web Editions:</strong> if you choose Web Reader
+              delivery, each morning&apos;s edition and its inline images are
+              stored behind a private random link and automatically purged{" "}
+              <strong>24 hours after you first open it</strong>, or{" "}
+              <strong>7 days after creation</strong> if unopened
+            </li>
           </ul>
         </section>
 
@@ -226,7 +233,10 @@ export default function PrivacyPage() {
             </a>{" "}
             hosted PostgreSQL database. EPUB files are stored in Supabase
             Storage so you can download past editions from your dashboard, and
-            are deleted with your account.
+            are deleted with your account. Temporary Web Editions and their
+            images are automatically deleted 24 hours after opening (or 7 days
+            if unopened), and are also removed immediately if you delete your
+            account.
           </p>
         </section>
 

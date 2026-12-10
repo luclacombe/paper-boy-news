@@ -10,8 +10,15 @@ vi.mock("@/lib/auth", () => ({
 
 // Mock DB
 const mockDeleteWhere = vi.fn().mockResolvedValue(undefined);
+const mockWebEditionRows: { imagePaths: unknown }[] = [];
+const mockSelectWhere = vi.fn().mockImplementation(() => Promise.resolve(mockWebEditionRows));
 vi.mock("@/db", () => ({
   db: {
+    select: vi.fn().mockReturnValue({
+      from: vi.fn().mockReturnValue({
+        where: (...args: unknown[]) => mockSelectWhere(...args),
+      }),
+    }),
     delete: vi.fn().mockReturnValue({
       where: (...args: unknown[]) => mockDeleteWhere(...args),
     }),
@@ -23,6 +30,14 @@ const mockAdminDeleteUser = vi.fn().mockResolvedValue({ error: null });
 const mockAdminUpdateUserById = vi.fn().mockResolvedValue({ error: null });
 const mockStorageList = vi.fn().mockResolvedValue({ data: [] });
 const mockStorageRemove = vi.fn().mockResolvedValue({ error: null });
+const mockWebStorageRemove = vi.fn().mockResolvedValue({ error: null });
+const mockStorageFrom = vi.fn().mockImplementation((bucket: string) => ({
+  list: (...args: unknown[]) => mockStorageList(...args),
+  remove: (...args: unknown[]) =>
+    bucket === "web-editions"
+      ? mockWebStorageRemove(...args)
+      : mockStorageRemove(...args),
+}));
 
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: () => ({
@@ -34,10 +49,7 @@ vi.mock("@/lib/supabase/admin", () => ({
       },
     },
     storage: {
-      from: () => ({
-        list: (...args: unknown[]) => mockStorageList(...args),
-        remove: (...args: unknown[]) => mockStorageRemove(...args),
-      }),
+      from: (bucket: string) => mockStorageFrom(bucket),
     },
   }),
 }));
@@ -209,6 +221,10 @@ describe("changePassword", () => {
 describe("deleteAccount", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockWebEditionRows.length = 0;
+    mockStorageList.mockResolvedValue({ data: [] });
+    mockStorageRemove.mockResolvedValue({ error: null });
+    mockWebStorageRemove.mockResolvedValue({ error: null });
   });
 
   it("throws when not authenticated", async () => {
@@ -281,6 +297,75 @@ describe("deleteAccount", () => {
     await expect(deleteAccount()).rejects.toThrow("Failed to delete account");
     // Profile is deleted first (credentials cleaned up), even if auth deletion fails
     expect(mockDeleteWhere).toHaveBeenCalled();
+  });
+
+  it("gathers web_editions imagePaths before cascade delete and batch-removes from web-editions bucket", async () => {
+    const callOrder: string[] = [];
+    mockSelectWhere.mockImplementationOnce(() => {
+      callOrder.push("select_web_editions");
+      return Promise.resolve([
+        { imagePaths: ["u1/ed1/img1.jpg", "u1/ed1/img2.jpg"] },
+        { imagePaths: ["u1/ed2/img3.jpg"] },
+      ]);
+    });
+    mockDeleteWhere.mockImplementationOnce(() => {
+      callOrder.push("delete_profile");
+      return Promise.resolve(undefined);
+    });
+    mockWebStorageRemove.mockImplementationOnce(() => {
+      callOrder.push("remove_web_images");
+      return Promise.resolve({ error: null });
+    });
+
+    mockGetAuthUser.mockResolvedValue(FAKE_USER_EMAIL);
+    mockGetUserProfile.mockResolvedValue(FAKE_PROFILE);
+    mockAdminDeleteUser.mockResolvedValue({ error: null });
+
+    const { deleteAccount } = await import("@/actions/account");
+    const result = await deleteAccount();
+
+    expect(result).toEqual({ success: true });
+    expect(callOrder).toEqual([
+      "select_web_editions",
+      "delete_profile",
+      "remove_web_images",
+    ]);
+    expect(mockStorageFrom).toHaveBeenCalledWith("web-editions");
+    expect(mockWebStorageRemove).toHaveBeenCalledWith([
+      "u1/ed1/img1.jpg",
+      "u1/ed1/img2.jpg",
+      "u1/ed2/img3.jpg",
+    ]);
+  });
+
+  it("chunks web-editions storage deletes into batches of 100", async () => {
+    const paths = Array.from({ length: 250 }, (_, i) => `u1/ed1/img-${i}.jpg`);
+    mockWebEditionRows.push({ imagePaths: paths });
+    mockGetAuthUser.mockResolvedValue(FAKE_USER_EMAIL);
+    mockGetUserProfile.mockResolvedValue(FAKE_PROFILE);
+    mockAdminDeleteUser.mockResolvedValue({ error: null });
+
+    const { deleteAccount } = await import("@/actions/account");
+    await deleteAccount();
+
+    expect(mockWebStorageRemove).toHaveBeenCalledTimes(3);
+    expect(mockWebStorageRemove.mock.calls[0][0]).toHaveLength(100);
+    expect(mockWebStorageRemove.mock.calls[1][0]).toHaveLength(100);
+    expect(mockWebStorageRemove.mock.calls[2][0]).toHaveLength(50);
+  });
+
+  it("completes auth deletion even if web-editions storage cleanup throws", async () => {
+    mockWebEditionRows.push({ imagePaths: ["u1/ed1/img.jpg"] });
+    mockWebStorageRemove.mockRejectedValueOnce(new Error("Bucket error"));
+    mockGetAuthUser.mockResolvedValue(FAKE_USER_EMAIL);
+    mockGetUserProfile.mockResolvedValue(FAKE_PROFILE);
+    mockAdminDeleteUser.mockResolvedValue({ error: null });
+
+    const { deleteAccount } = await import("@/actions/account");
+    const result = await deleteAccount();
+
+    expect(result).toEqual({ success: true });
+    expect(mockAdminDeleteUser).toHaveBeenCalledWith("auth-1");
   });
 });
 

@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   GOOGLE_DRIVE_DISABLED,
+  getDeliveryMethodsForDevice,
   getDefaultDeliveryMethodForDevice,
   isDeliveryMethodDisabled,
 } from "@/lib/constants";
@@ -57,6 +58,19 @@ describe("computeSetupStatus with Google Drive", () => {
     expect(status.needsDriveAuth).toBe(false);
     expect(status.isFullyConfigured).toBe(true);
   });
+
+  it("treats 'web' delivery method as fully configured even without recipientEmail", () => {
+    const webConfig = {
+      ...BASE_CONFIG,
+      device: "other" as const,
+      deliveryMethod: "web" as const,
+      recipientEmail: "",
+    };
+    const status = computeSetupStatus(webConfig, 0, false);
+    expect(status.needsRecipientEmail).toBe(false);
+    expect(status.needsDriveAuth).toBe(false);
+    expect(status.isFullyConfigured).toBe(true);
+  });
 });
 
 describe("device default delivery methods", () => {
@@ -64,5 +78,20 @@ describe("device default delivery methods", () => {
     const defaultKobo = getDefaultDeliveryMethodForDevice("kobo");
     expect(defaultKobo).not.toBe("google_drive");
     expect(isDeliveryMethodDisabled(defaultKobo)).toBe(false);
+  });
+
+  it("defaults 'other' (Phone, Tablet & Web) to 'web' as first delivery method", () => {
+    const otherMethods = getDeliveryMethodsForDevice("other");
+    expect(otherMethods[0].value).toBe("web");
+    expect(getDefaultDeliveryMethodForDevice("other")).toBe("web");
+  });
+
+  it("offers 'web' delivery option on kobo and remarkable as well", () => {
+    expect(
+      getDeliveryMethodsForDevice("kobo").some((m) => m.value === "web")
+    ).toBe(true);
+    expect(
+      getDeliveryMethodsForDevice("remarkable").some((m) => m.value === "web")
+    ).toBe(true);
   });
 });

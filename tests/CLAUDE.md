@@ -17,17 +17,19 @@ pytest -k "test_build"           # By name pattern
 - `test_cache.py` — In-memory content cache (ContentCache)
 - `test_config.py` — YAML config loading + validation
 - `test_cover.py` — Cover image generation
-- `test_epub.py` — EPUB creation + metadata
-- `test_feeds.py` — RSS fetching + article extraction + cache integration + FT Playwright handler + BoF Arc Publishing handler
-- `test_filters.py` — Post-extraction content filters (paywall, junk stripping, section/trailing junk, quality gate)
-- `test_images.py` — Image optimization
-- `test_main.py` — Build pipeline orchestration + cache threading
-- `test_delivery.py` — Delivery backends
-- `test_email_template.py` — Email template rendering (delivery, failure notification, admin alert)
+- `test_epub.py` — EPUB creation, HTML metadata escaping, SHA-256 image dedup, dark-mode CSS
+- `test_web_edition.py` — Web reader JSON bundle builder, SHA-256 image dedup, web HTML sanitization
+- `test_feeds.py` — RSS/API fetching (ESPN Core API, WP REST API, RSS-first fast path), extraction, skip sentinel, reading-time budget, `exclude_urls`
+- `test_filters.py` — Post-extraction content filters (`lxml` junk stripping, paywall, quality, `sanitize_html`, `sanitize_html_for_web`)
+- `test_images.py` — Image optimization (EXIF, white-bg alpha compositing, sizing, caps)
+- `test_main.py` — Build pipeline orchestration + cache/exclude_urls/web bundle threading
+- `test_delivery.py` — Delivery backends (Drive, Resend EPUB, Resend web link, local)
+- `test_email_template.py` — Email template rendering (EPUB delivery, web link delivery, failure notification, admin alert)
 - `test_cli.py` — CLI commands
 
-### Build Pipeline Tests
-- `test_build_for_users.py` — Build script delivery method snapshotting, mid-build safety, on-demand flow, config construction, helper functions, failure notifications
+### Build Pipeline & Health Tests
+- `test_build_for_users.py` — Build script delivery method snapshotting, `"web"` build/deliver/cleanup, self-healing delivery window, 14d `exclude_urls`, rolling `compute_feed_health()` / `upsert_feed_stats()`, failure notifications
+- `test_catalog_health.py` — Weekly catalog health sweep, catalog loader, Markdown summary, admin digest alerts
 
 ## Test Patterns
 
@@ -48,4 +50,4 @@ pytest -k "test_build"           # By name pattern
 - `conftest.py` has shared fixtures
 - `test_feeds.py` uses `_LONG_CONTENT` (250 words) for mock extraction results — content must pass the 200-word quality gate in `filters.py`
 - Legacy FastAPI API tests are in `legacy/api/tests/`
-- Next.js tests are separate — they live in `web/src/__tests__/` and use Vitest (224 tests across 20 files, including `reading-time.test.ts` (18), `budget-bar.test.ts` (6), `feed-badges.test.ts` (6), `feed-chip-grid.test.ts` (grouping logic), `lib/feed-catalog.test.ts` (bundle ids resolve, unique feed ids/urls))
+- Next.js tests are separate — they live in `web/src/__tests__/` and use Vitest (300 tests across 24 files, including `web-reader.test.ts`, `api/read-open.test.ts`, `api/feed-validate.test.ts`, `api/auth-confirm.test.ts`, `reading-time.test.ts`, `budget-bar.test.ts`, `feed-badges.test.ts`, `feed-chip-grid.test.ts`, `lib/feed-catalog.test.ts`)

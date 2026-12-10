@@ -1,27 +1,31 @@
 """Build and deliver newspapers for web app users via Supabase.
 
-Three modes:
+Four modes:
   1. On-demand: BUILD_RECORD_ID set — build (or deliver) for a single record
   2. Build:     BUILD_MODE=build — build users whose local time is midnight–5 AM
   3. Deliver:   BUILD_MODE=deliver — deliver pre-built papers once due (self-healing)
+  4. Cleanup:   BUILD_MODE=cleanup — purge expired web editions and old EPUBs
 
 Six build windows run every 4 hours (03:45, 07:45, 11:45, 15:45, 19:45, 23:45 UTC).
 Each window builds only users where it's currently midnight–5 AM local time.
 Edition date = today's calendar date in the user's timezone (no rollover).
 
 Environment variables:
-  SUPABASE_URL            — Supabase project URL
+  SUPABASE_URL              — Supabase project URL
   SUPABASE_SERVICE_ROLE_KEY — Service role key (bypasses RLS)
-  GOOGLE_CLIENT_ID        — For OAuth token refresh
-  GOOGLE_CLIENT_SECRET    — For OAuth token refresh
-  BUILD_RECORD_ID         — (optional) Specific delivery_history record ID
-  BUILD_MODE              — (optional) "build" or "deliver"
+  GOOGLE_CLIENT_ID          — For OAuth token refresh
+  GOOGLE_CLIENT_SECRET      — For OAuth token refresh
+  WEB_APP_URL               — Base URL for web reader links
+  BUILD_RECORD_ID           — (optional) Specific delivery_history record ID
+  BUILD_MODE                — (optional) "build", "deliver", or "cleanup"
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import secrets
 import sys
 import tempfile
 from datetime import date, datetime, timedelta
@@ -44,7 +48,8 @@ from paper_boy.config import (
 import resend
 
 from paper_boy.cache import ContentCache
-from paper_boy.delivery import deliver
+from paper_boy.delivery import deliver, deliver_resend_web_link
+
 from paper_boy.email_template import (
     render_admin_alert_email,
     render_empty_edition_email,
@@ -60,6 +65,12 @@ EDITION_ROLLOVER_HOUR = 5
 
 # Average reading speed (words per minute) for reading time estimation
 _READING_WPM = 238
+
+# Web reader & storage retention constants
+WEB_APP_URL = os.environ.get("WEB_APP_URL", "https://www.paper-boy-news.com").rstrip("/")
+WEB_EDITION_UNOPENED_TTL_DAYS = 7
+WEB_EDITION_PURGED_RETENTION_DAYS = 30
+EPUB_STORAGE_RETENTION_DAYS = 14
 
 # New health columns added in migration 20261210203100 (stripped on PGRST204 schema drift)
 _FEED_STATS_HEALTH_COLUMNS = (
@@ -675,6 +686,14 @@ def _epub_filename(title: str, edition_date_str: str) -> str:
     return f"{title.replace(' ', '-')}-{edition_date_str}.epub"
 
 
+def _format_edition_date(edition_date_str: str) -> str:
+    """Convert ISO YYYY-MM-DD date string to human-readable format (e.g. 'May 3, 2026')."""
+    try:
+        return datetime.strptime(edition_date_str, "%Y-%m-%d").strftime("%B %-d, %Y")
+    except (ValueError, IndexError, TypeError):
+        return edition_date_str
+
+
 def _get_result_article_count(result) -> int:
     """Return article count from BuildResult (supports both total_articles and article_count)."""
     val = getattr(result, "total_articles", None)
@@ -690,10 +709,15 @@ def _get_result_article_count(result) -> int:
 
 
 def _get_result_article_urls(result) -> list[str]:
-    """Extract delivered article URLs from BuildResult or sections."""
+    """Extract delivered article URLs from BuildResult, web_edition, or sections."""
     urls = getattr(result, "article_urls", None)
     if isinstance(urls, list):
         return [u for u in urls if isinstance(u, str) and u]
+    web_edition = getattr(result, "web_edition", None)
+    if web_edition is not None:
+        we_urls = getattr(web_edition, "article_urls", None)
+        if isinstance(we_urls, list):
+            return [u for u in we_urls if isinstance(u, str) and u]
     extracted: list[str] = []
     for s in getattr(result, "sections", None) or []:
         for a in getattr(s, "articles", None) or []:
@@ -703,6 +727,17 @@ def _get_result_article_urls(result) -> list[str]:
     return extracted
 
 
+def _compute_web_bundle_size(web_edition) -> tuple[int, str]:
+    """Compute byte size and formatted size label for a WebEditionBundle."""
+    try:
+        json_bytes = len(json.dumps(web_edition.content_json).encode("utf-8"))
+    except (TypeError, ValueError):
+        json_bytes = 0
+    img_bytes = sum(len(data) for _, data in (getattr(web_edition, "images", None) or []))
+    total_bytes = json_bytes + img_bytes
+    return total_bytes, _format_file_size(total_bytes)
+
+
 def _generate_delivery_message(config: Config) -> str:
     """Generate a human-readable delivery success message."""
     method = config.delivery.method
@@ -710,9 +745,244 @@ def _generate_delivery_message(config: Config) -> str:
         return f"Uploaded to Google Drive ({config.delivery.google_drive.folder_name})"
     elif method == "email":
         return f"Emailed to {config.delivery.email.recipient}"
+    elif method == "web":
+        recipient = config.delivery.email.recipient
+        if recipient:
+            return f"Emailed web edition link to {recipient}"
+        return "Available in web reader"
     elif method == "koreader":
         return "Available via wireless sync"
     return "Available for download"
+
+
+def _upload_web_edition(
+    sb,
+    *,
+    auth_id: str,
+    user_id: str,
+    record_id: str,
+    web_edition,
+) -> str:
+    """Upload web edition images to private Storage and persist web_editions row.
+
+    Returns the generated opaque access token (never logged).
+    """
+    token = secrets.token_hex(32)
+    storage_prefix = f"{auth_id}/{record_id}"
+    image_paths: list[str] = []
+
+    for filename, img_bytes in (getattr(web_edition, "images", None) or []):
+        img_path = f"{storage_prefix}/{filename}"
+        try:
+            sb.storage.from_("web-editions").upload(
+                img_path,
+                img_bytes,
+                {"content-type": "image/jpeg", "upsert": "true"},
+            )
+            image_paths.append(img_path)
+        except Exception as e:
+            logger.warning(
+                "Web edition image upload failed for record %s (%s): %s",
+                record_id, filename, e,
+            )
+
+    expires_at = (
+        datetime.now(ZoneInfo("UTC")) + timedelta(days=WEB_EDITION_UNOPENED_TTL_DAYS)
+    ).isoformat()
+
+    sb.table("web_editions").upsert(
+        {
+            "delivery_id": record_id,
+            "user_id": user_id,
+            "token": token,
+            "storage_prefix": storage_prefix,
+            "image_paths": image_paths,
+            "content_json": web_edition.content_json,
+            "expires_at": expires_at,
+        },
+        on_conflict="delivery_id",
+    ).execute()
+
+    return token
+
+
+def _resolve_web_recipient(sb, profile: dict) -> str:
+    """Resolve recipient email for web edition link delivery.
+
+    Uses profile.recipient_email when non-empty; otherwise falls back to the
+    user's Supabase Auth account email. Returns "" if neither is available.
+    """
+    recipient = (profile.get("recipient_email") or "").strip()
+    if recipient:
+        return recipient
+
+    auth_id = profile.get("auth_id")
+    if not auth_id:
+        return ""
+
+    try:
+        auth_user = sb.auth.admin.get_user_by_id(auth_id)
+        email = getattr(getattr(auth_user, "user", None), "email", None)
+        return (email or "").strip()
+    except Exception as e:
+        logger.warning(
+            "Could not look up account email for user %s: %s",
+            profile.get("id", "unknown"), e,
+        )
+        return ""
+
+
+def _extract_read_minutes_from_content(content_json: dict | None) -> int | None:
+    """Extract estimated reading time (minutes) from stored web edition JSON."""
+    if not isinstance(content_json, dict):
+        return None
+    raw = (
+        content_json.get("totalReadMinutes")
+        or content_json.get("total_read_minutes")
+        or content_json.get("estimated_read_min")
+    )
+    if isinstance(raw, (int, float)) and raw > 0:
+        return int(round(raw))
+    return None
+
+
+def _get_web_app_url() -> str:
+    """Return configured web app base URL without trailing slash."""
+    return (os.environ.get("WEB_APP_URL") or WEB_APP_URL).rstrip("/")
+
+
+def cleanup_expired_editions(sb) -> dict[str, int]:
+    """Purge expired web editions, hard-delete old tombstones, and prune old EPUBs.
+
+    Step A: Expired web_editions (purged_at IS NULL AND expires_at < now, limit 200)
+            — remove images from 'web-editions' bucket in chunks of 100 and clear
+              content_json / image_paths with purged_at = now.
+    Step B: Hard-delete web_editions rows where purged_at < now - 30 days.
+    Step C: Old EPUBs in delivery_history (epub_storage_path IS NOT NULL AND
+            created_at < now - 14 days, limit 200) — remove from 'epubs' bucket
+            in chunks of 100 and set epub_storage_path = None.
+    """
+    now_utc = datetime.now(ZoneInfo("UTC"))
+    now_iso = now_utc.isoformat()
+    stats = {
+        "web_editions_purged": 0,
+        "web_images_removed": 0,
+        "web_editions_deleted": 0,
+        "epubs_removed": 0,
+    }
+
+    # Step A: Purge expired web editions
+    try:
+        expired = (
+            sb.table("web_editions")
+            .select("id, image_paths")
+            .is_("purged_at", "null")
+            .lt("expires_at", now_iso)
+            .limit(200)
+            .execute()
+        )
+        expired_rows = expired.data if isinstance(getattr(expired, "data", None), list) else []
+    except Exception as e:
+        logger.warning("Cleanup Step A (query expired web_editions) skipped: %s", e)
+        expired_rows = []
+
+    if expired_rows:
+        image_paths = [
+            p
+            for row in expired_rows
+            for p in (row.get("image_paths") or [])
+            if isinstance(p, str) and p
+        ]
+        for i in range(0, len(image_paths), 100):
+            chunk = image_paths[i : i + 100]
+            try:
+                sb.storage.from_("web-editions").remove(chunk)
+                stats["web_images_removed"] += len(chunk)
+            except Exception as e:
+                logger.warning("Failed to remove %d web-edition images: %s", len(chunk), e)
+
+        row_ids = [row["id"] for row in expired_rows if row.get("id")]
+        if row_ids:
+            try:
+                sb.table("web_editions").update({
+                    "content_json": None,
+                    "image_paths": [],
+                    "purged_at": now_iso,
+                }).in_("id", row_ids).execute()
+                stats["web_editions_purged"] = len(row_ids)
+            except Exception as e:
+                logger.warning("Failed to mark %d web editions purged: %s", len(row_ids), e)
+
+    # Step B: Hard-delete web_editions tombstones older than 30 days
+    delete_cutoff = (
+        now_utc - timedelta(days=WEB_EDITION_PURGED_RETENTION_DAYS)
+    ).isoformat()
+    try:
+        deleted = (
+            sb.table("web_editions")
+            .delete()
+            .lt("purged_at", delete_cutoff)
+            .execute()
+        )
+        deleted_data = getattr(deleted, "data", None)
+        if isinstance(deleted_data, list):
+            stats["web_editions_deleted"] = len(deleted_data)
+    except Exception as e:
+        logger.warning("Cleanup Step B (delete old purged web_editions) skipped: %s", e)
+
+    # Step C: Clean up old EPUBs in 'epubs' bucket (> 14 days)
+    epub_cutoff = (
+        now_utc - timedelta(days=EPUB_STORAGE_RETENTION_DAYS)
+    ).isoformat()
+    try:
+        old_epubs = (
+            sb.table("delivery_history")
+            .select("id, epub_storage_path")
+            .not_.is_("epub_storage_path", "null")
+            .lt("created_at", epub_cutoff)
+            .limit(200)
+            .execute()
+        )
+        epub_rows = old_epubs.data if isinstance(getattr(old_epubs, "data", None), list) else []
+    except Exception as e:
+        logger.warning("Cleanup Step C (query old EPUBs) skipped: %s", e)
+        epub_rows = []
+
+    if epub_rows:
+        epub_paths = [
+            row["epub_storage_path"]
+            for row in epub_rows
+            if isinstance(row.get("epub_storage_path"), str) and row["epub_storage_path"]
+        ]
+        for i in range(0, len(epub_paths), 100):
+            chunk = epub_paths[i : i + 100]
+            try:
+                sb.storage.from_("epubs").remove(chunk)
+                stats["epubs_removed"] += len(chunk)
+            except Exception as e:
+                logger.warning("Failed to remove %d old EPUBs from storage: %s", len(chunk), e)
+
+        epub_ids = [row["id"] for row in epub_rows if row.get("id")]
+        if epub_ids:
+            try:
+                sb.table("delivery_history").update({
+                    "epub_storage_path": None,
+                }).in_("id", epub_ids).execute()
+            except Exception as e:
+                logger.warning(
+                    "Failed to clear epub_storage_path on %d records: %s",
+                    len(epub_ids), e,
+                )
+
+    logger.info(
+        "Storage cleanup complete: %d web editions purged (%d images removed), "
+        "%d purged rows deleted, %d old EPUBs removed",
+        stats["web_editions_purged"],
+        stats["web_images_removed"],
+        stats["web_editions_deleted"],
+        stats["epubs_removed"],
+    )
+    return stats
 
 
 def _write_back_tokens(sb, prof: dict, user_id: str, token_data: dict | None) -> None:
@@ -941,10 +1211,11 @@ def _build_for_user(
     *,
     collect_observations: list[tuple[bool, list[FeedObservation]]] | None = None,
 ) -> None:
-    """Build EPUB for a user and update the delivery_history record.
+    """Build EPUB or web edition for a user and update the delivery_history record.
 
-    Sets status to "built" (for auto-delivery users) or "delivered" (for local/koreader).
-    On-demand callers should use build_and_deliver_for_record() instead.
+    Sets status to "built" (for auto-delivery users, including "web") or
+    "delivered" (for local/koreader). On-demand callers should use
+    build_and_deliver_for_record() instead.
 
     Uses record_delivery_method (from when the build was requested) instead of the
     live profile, so settings changes mid-build don't break delivery.
@@ -952,6 +1223,7 @@ def _build_for_user(
     edition_date_str = edition_date.isoformat()
     delivery_method = record_delivery_method or prof.get("delivery_method", "local")
     is_local = delivery_method in ("local", "koreader")
+    is_web = delivery_method == "web"
     include_images = bool(prof.get("include_images", True))
 
     try:
@@ -961,6 +1233,65 @@ def _build_for_user(
             prof_snapshot, feed_list, feed_stats_map=feed_stats_map
         )
         exclude_urls = _fetch_recent_article_urls(sb, prof["id"], days=14)
+
+        if is_web:
+            result = build_newspaper(
+                config,
+                issue_date=edition_date,
+                cache=cache,
+                exclude_urls=exclude_urls or None,
+                build_epub_file=False,
+                build_web_bundle=True,
+            )
+            if result.web_edition is None:
+                raise RuntimeError("Web edition bundle was not generated")
+
+            _upload_web_edition(
+                sb,
+                auth_id=prof["auth_id"],
+                user_id=prof["id"],
+                record_id=record_id,
+                web_edition=result.web_edition,
+            )
+
+            file_size_bytes, file_size = _compute_web_bundle_size(result.web_edition)
+            article_count = _get_result_article_count(result)
+            article_urls = _get_result_article_urls(result)
+            sections = [
+                {"name": s.name, "headlines": [a.title for a in s.articles[:5]]}
+                for s in result.sections
+            ]
+
+            update_data: dict = {
+                "status": "built",
+                "article_count": article_count,
+                "source_count": len(feed_list),
+                "file_size": file_size,
+                "file_size_bytes": file_size_bytes,
+                "epub_storage_path": None,
+                "sections": sections,
+                "article_urls": article_urls,
+            }
+            _safe_update_delivery_history(
+                sb, record_id, update_data,
+                on_drift_remove=("resend_message_id", "article_urls"),
+            )
+
+            logger.info(
+                "Built web edition %s for user %s: %d articles, %s [built]",
+                edition_date_str,
+                prof["id"],
+                article_count,
+                file_size,
+            )
+
+            _record_observations(
+                sb,
+                result.feed_observations,
+                include_images=include_images,
+                collect_observations=collect_observations,
+            )
+            return
 
         with tempfile.TemporaryDirectory(prefix="paperboy_") as tmp_dir:
             filename = _epub_filename(prof["title"], edition_date_str)
@@ -1009,7 +1340,7 @@ def _build_for_user(
                 final_status = "built"
                 delivery_message = None
 
-            update_data: dict = {
+            update_data = {
                 "status": final_status,
                 "article_count": article_count,
                 "source_count": len(feed_list),
@@ -1085,7 +1416,7 @@ def _build_for_user(
 
 
 def _deliver_record(sb, rec: dict, prof: dict) -> None:
-    """Deliver a pre-built EPUB from Supabase Storage and update the record.
+    """Deliver a pre-built EPUB or web edition and update the record.
 
     Idempotent: if `resend_message_id` is already populated, the email was
     already sent in a previous run — we just mark the record as delivered
@@ -1093,20 +1424,20 @@ def _deliver_record(sb, rec: dict, prof: dict) -> None:
     record UUID) provides 24h server-side dedupe as defense-in-depth.
 
     Three phases, with deliberate failure boundaries:
-      1. Setup (config, token data, storage download). Failure here is a
-         real failure — record→failed and notify the user.
-      2. Send (the call to deliver()). Failure here is a real failure too.
+      1. Setup (config, token data, storage download or web_editions lookup).
+         Failure here is a real failure — record→failed and notify the user.
+      2. Send (the call to deliver() / deliver_resend_web_link()). Failure
+         here is a real failure too.
       3. Post-send bookkeeping (token writeback + status update). The email
          is OUT THE DOOR. Failures from here on MUST NOT trigger a
-         user-facing failure notification — they get logged + admin alert
-         only. Real incident on 2026-05-04 sent 5 users phantom "delivery
-         issue" emails when the post-send UPDATE failed.
+         user-facing failure notification — they get logged only.
     """
     record_id = rec["id"]
     user_id = rec["user_id"]
     epub_storage_path = rec.get("epub_storage_path")
     edition_date_str = rec.get("edition_date", "unknown")
     record_delivery_method_raw = rec.get("delivery_method")
+    effective_method = record_delivery_method_raw or prof.get("delivery_method", "local")
     delivery_method_for_notify = (
         record_delivery_method_raw or prof.get("delivery_method", "unknown")
     )
@@ -1123,6 +1454,103 @@ def _deliver_record(sb, rec: dict, prof: dict) -> None:
             {"status": "delivered", "delivery_message": "Already delivered"},
             on_drift_remove=("resend_message_id", "article_urls"),
         )
+        return
+
+    # ── Web reader delivery path (no EPUB required) ──
+    if effective_method == "web":
+        # Phase 1: setup (pre-send)
+        try:
+            web_resp = (
+                sb.table("web_editions")
+                .select("token, content_json")
+                .eq("delivery_id", record_id)
+                .limit(1)
+                .execute()
+            )
+            web_rows = web_resp.data if isinstance(getattr(web_resp, "data", None), list) else []
+            if not web_rows or not web_rows[0].get("token"):
+                raise RuntimeError("No web edition found in web_editions for delivery")
+
+            web_row = web_rows[0]
+            token = web_row["token"]
+            estimated_read_min = _extract_read_minutes_from_content(web_row.get("content_json"))
+
+            recipient = _resolve_web_recipient(sb, prof)
+            if not recipient:
+                raise ValueError(
+                    "Web edition delivery requires a recipient email address."
+                )
+
+            prof_snapshot = dict(prof)
+            prof_snapshot["delivery_method"] = "web"
+            prof_snapshot["recipient_email"] = recipient
+            config = build_config_from_profile(prof_snapshot, [])
+            read_url = f"{_get_web_app_url()}/read/{token}"
+            formatted_date = (
+                _format_edition_date(edition_date_str)
+                if edition_date_str and edition_date_str != "unknown"
+                else None
+            )
+            if deliver_resend_web_link is None:
+                raise RuntimeError("deliver_resend_web_link is not available")
+        except Exception as e:
+            logger.exception("Pre-delivery setup failed for web record %s", record_id)
+            err = f"Delivery failed: {str(e)[:480]}"
+            sb.table("delivery_history").update({
+                "status": "failed", "error_message": err,
+            }).eq("id", record_id).execute()
+            _send_failure_notifications(
+                sb,
+                record_id=record_id,
+                prof=prof,
+                error_message=err,
+                edition_date_str=edition_date_str,
+                delivery_method=delivery_method_for_notify,
+            )
+            return
+
+        # Phase 2: send
+        try:
+            message_id = deliver_resend_web_link(
+                read_url,
+                config,
+                edition_date=formatted_date,
+                article_count=rec.get("article_count", 0) or 0,
+                source_count=rec.get("source_count", 0) or 0,
+                sections=rec.get("sections"),
+                estimated_read_min=estimated_read_min,
+                idempotency_key=record_id,
+            )
+        except Exception as e:
+            logger.exception("Web link delivery send failed for record %s", record_id)
+            err = f"Delivery failed: {str(e)[:480]}"
+            sb.table("delivery_history").update({
+                "status": "failed", "error_message": err,
+            }).eq("id", record_id).execute()
+            _send_failure_notifications(
+                sb,
+                record_id=record_id,
+                prof=prof,
+                error_message=err,
+                edition_date_str=edition_date_str,
+                delivery_method=delivery_method_for_notify,
+            )
+            return
+
+        # Phase 3: post-send bookkeeping. Email is OUT THE DOOR.
+        delivery_message = _generate_delivery_message(config)
+        update_payload: dict = {
+            "status": "delivered",
+            "delivery_message": delivery_message,
+        }
+        if message_id:
+            update_payload["resend_message_id"] = message_id
+
+        _safe_update_delivery_history(
+            sb, record_id, update_payload,
+            on_drift_remove=("resend_message_id", "article_urls"),
+        )
+        logger.info("Delivered record %s via web", record_id)
         return
 
     if not epub_storage_path:
@@ -1205,7 +1633,7 @@ def _deliver_record(sb, rec: dict, prof: dict) -> None:
             record_id,
         )
 
-    update_payload: dict = {
+    update_payload = {
         "status": "delivered",
         "delivery_message": delivery_message,
     }
@@ -1225,8 +1653,8 @@ def build_and_deliver_for_record(
 ) -> None:
     """On-demand mode: build and/or deliver for a specific delivery_history record.
 
-    If the record is already "built" (EPUB in Storage), skips to delivery.
-    Otherwise builds + delivers in one step.
+    If the record is already "built" (EPUB in Storage or web edition), skips to
+    delivery. Otherwise builds + delivers in one step.
     """
     sb = get_supabase()
 
@@ -1250,15 +1678,17 @@ def build_and_deliver_for_record(
 
     prof = profile.data
 
-    # If record is already "built", skip to delivery-only
-    if rec["status"] == "built" and rec.get("epub_storage_path"):
-        logger.info("Record %s already built — delivering from storage", record_id)
-        _deliver_record(sb, rec, prof)
-        return
-
     # Use the delivery_method from the record (snapshot from when build was requested)
     # so settings changes mid-build don't break delivery
     record_delivery_method = rec.get("delivery_method") or prof.get("delivery_method", "local")
+
+    # If record is already "built", skip to delivery-only
+    if rec["status"] == "built" and (
+        rec.get("epub_storage_path") or record_delivery_method == "web"
+    ):
+        logger.info("Record %s already built — delivering", record_id)
+        _deliver_record(sb, rec, prof)
+        return
 
     # Fetch user feeds
     feeds = (
@@ -1288,6 +1718,114 @@ def build_and_deliver_for_record(
         prof_snapshot = dict(prof)
         prof_snapshot["delivery_method"] = record_delivery_method
         config = build_config_from_profile(prof_snapshot, feed_list, feed_stats_map=feed_stats_map)
+
+        if record_delivery_method == "web":
+            result = build_newspaper(
+                config,
+                issue_date=edition_date,
+                cache=cache,
+                exclude_urls=exclude_urls or None,
+                build_epub_file=False,
+                build_web_bundle=True,
+            )
+            if result.web_edition is None:
+                raise RuntimeError("Web edition bundle was not generated")
+
+            token = _upload_web_edition(
+                sb,
+                auth_id=prof["auth_id"],
+                user_id=user_id,
+                record_id=record_id,
+                web_edition=result.web_edition,
+            )
+
+            file_size_bytes, file_size = _compute_web_bundle_size(result.web_edition)
+            article_count = _get_result_article_count(result)
+            article_urls = _get_result_article_urls(result)
+            sections = [
+                {"name": s.name, "headlines": [a.title for a in s.articles[:5]]}
+                for s in result.sections
+            ]
+            estimated_read_min = getattr(result.web_edition, "estimated_read_min", None)
+            if not isinstance(estimated_read_min, int):
+                estimated_read_min = _extract_read_minutes_from_content(
+                    getattr(result.web_edition, "content_json", None)
+                )
+
+            message_id: str | None = None
+            try:
+                recipient = _resolve_web_recipient(sb, prof)
+                if not recipient:
+                    raise ValueError(
+                        "Web edition delivery requires a recipient email address."
+                    )
+                config.delivery.email.recipient = recipient
+                if deliver_resend_web_link is None:
+                    raise RuntimeError("deliver_resend_web_link is not available")
+                read_url = f"{_get_web_app_url()}/read/{token}"
+                message_id = deliver_resend_web_link(
+                    read_url,
+                    config,
+                    edition_date=_format_edition_date(edition_date_str),
+                    article_count=article_count,
+                    source_count=len(feed_list),
+                    sections=sections,
+                    estimated_read_min=estimated_read_min,
+                    idempotency_key=record_id,
+                )
+                delivery_message = _generate_delivery_message(config)
+            except Exception as e:
+                delivery_message = f"Delivery failed: {e}"
+                logger.error("Web delivery failed for record %s: %s", record_id, e)
+
+            delivery_failed = delivery_message.startswith("Delivery failed:")
+            final_status = "failed" if delivery_failed else "delivered"
+
+            update_data: dict = {
+                "status": final_status,
+                "article_count": article_count,
+                "source_count": len(feed_list),
+                "file_size": file_size,
+                "file_size_bytes": file_size_bytes,
+                "epub_storage_path": None,
+                "sections": sections,
+                "article_urls": article_urls,
+            }
+            if delivery_failed:
+                update_data["error_message"] = delivery_message[:500]
+            else:
+                update_data["delivery_message"] = delivery_message
+                if message_id:
+                    update_data["resend_message_id"] = message_id
+
+            _safe_update_delivery_history(
+                sb, record_id, update_data,
+                on_drift_remove=("resend_message_id", "article_urls"),
+            )
+
+            if delivery_failed:
+                _send_failure_notifications(
+                    sb,
+                    record_id=record_id,
+                    prof=prof,
+                    error_message=delivery_message[:500],
+                    edition_date_str=edition_date_str,
+                    delivery_method=record_delivery_method,
+                )
+
+            logger.info(
+                "Built and delivered web edition %s: %d articles, %s [%s]",
+                edition_date_str,
+                article_count,
+                file_size,
+                final_status,
+            )
+
+            try:
+                upsert_feed_stats(sb, result.feed_observations)
+            except Exception as e:
+                logger.warning("Feed stats upsert failed (non-critical): %s", e)
+            return
 
         with tempfile.TemporaryDirectory(prefix="paperboy_") as tmp_dir:
             filename = _epub_filename(prof["title"], edition_date_str)
@@ -1330,7 +1868,7 @@ def build_and_deliver_for_record(
             # Deliver if not local/koreader — use the record's delivery method, not live profile
             delivery_message = _generate_delivery_message(config)
             token_data = get_token_data(prof)
-            message_id: str | None = None
+            message_id = None
 
             if record_delivery_method not in ("local", "koreader"):
                 try:
@@ -1360,7 +1898,7 @@ def build_and_deliver_for_record(
             delivery_failed = delivery_message.startswith("Delivery failed:")
             final_status = "failed" if delivery_failed else "delivered"
 
-            update_data: dict = {
+            update_data = {
                 "status": final_status,
                 "article_count": article_count,
                 "source_count": len(feed_list),
@@ -1454,7 +1992,7 @@ def run_build_all() -> None:
 
     Uses a shared ContentCache to deduplicate RSS fetches, article extraction,
     and image downloads across all users in this window. Aggregates feed
-    observations once per window.
+    observations once per window and runs expired-edition storage cleanup.
     """
     sb = get_supabase()
 
@@ -1467,6 +2005,10 @@ def run_build_all() -> None:
 
     if not users.data:
         logger.info("No onboarded users found")
+        try:
+            cleanup_expired_editions(sb)
+        except Exception as e:
+            logger.warning("Storage cleanup failed (non-critical): %s", e)
         return
 
     cache = ContentCache()
@@ -1561,6 +2103,12 @@ def run_build_all() -> None:
 
     cache.log_stats()
     logger.info("Build phase complete: %d papers built", built_count)
+
+    # Clean up expired web editions and old EPUBs
+    try:
+        cleanup_expired_editions(sb)
+    except Exception as e:
+        logger.warning("Storage cleanup failed (non-critical): %s", e)
 
 
 # ─── Deliver mode: deliver pre-built papers at each user's time ──────────
@@ -1775,6 +2323,9 @@ def main():
     elif build_mode == "deliver":
         logger.info("Deliver mode: checking delivery windows")
         run_deliver()
+    elif build_mode == "cleanup":
+        logger.info("Cleanup mode: purging expired editions and old storage objects")
+        cleanup_expired_editions(get_supabase())
     else:
         logger.info("Scheduled mode (legacy): scanning all users")
         run_scheduled()
