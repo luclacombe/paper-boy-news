@@ -20,11 +20,11 @@ import urllib.request
 http.client._MAXHEADERS = 200
 from dataclasses import dataclass, field
 from io import BytesIO
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import feedparser
 import trafilatura
-from PIL import Image
+from PIL import Image, ImageOps
 
 from paper_boy.cache import ContentCache
 from paper_boy.config import Config, FeedConfig
@@ -291,8 +291,17 @@ _AD_SUBDOMAIN_PREFIXES = (
     "beacon.",
 )
 
+# Delimiter-bounded skip patterns so real editorial filenames like
+# road-trip.jpg, silicon-valley.jpg, avatar-movie.jpg, jenson-button.jpg
+# are NOT falsely skipped.
 _SKIP_PATTERNS = re.compile(
-    r"(logo|icon|avatar|sprite|banner|ad[-_]|tracking|badge|button|widget|social)",
+    r"(?:^|[/._-])(?:"
+    r"logo|icon|sprite|banner|tracking|badge|widget|social"
+    r"|ad[-_](?:banner|unit|slot|img|image|box|tag|creative|placeholder|pixel|top|side|left|right|bottom|footer|header|\d+)"
+    r"|(?:share|like|play|subscribe|follow|cta|nav|close|menu|search)[-_]?button"
+    r"|(?:user|author|profile|default|member)[-_]?avatar"
+    r")(?=$|[/._-])"
+    r"|/(?:avatar|button)\d*\.[a-z0-9]+$",
     re.IGNORECASE,
 )
 
@@ -301,23 +310,55 @@ _GENERIC_ALT = frozenset(
     {"image", "photo", "img", "picture", "thumbnail", "thumb", ""}
 )
 
-# Junk figcaption detection — carousel/sidebar images with UI labels or bylines
-_JUNK_FIGCAPTION_RE = re.compile(
-    r"^(?:Comments?|Share|Save|Print|Email|Bookmark)$"  # UI elements
-    r"|^[A-Z][A-Z\s]{2,30}$",                           # ALL-CAPS short strings (bylines)
+# Known UI icon / author avatar labels — images with these labels are dropped
+_UI_ICON_CAPTION_RE = re.compile(
+    r"^(?:Comments?|Share|Save|Print|Email|Bookmark|Close|Menu|Search)$"
+    r"|(?:'s|\u2019s)\s+avatar$",
+    re.IGNORECASE,
+)
+
+# Junk alt/caption strings that should be cleared to "" (keeping the photo)
+_JUNK_CAPTION_TEXT_RE = re.compile(
+    r"^Image\s+may\s+contain\b"
+    r"|^https?://\S+$"
+    r"|^Shutterstock\s+ID\b"
+    r"|^[\w\s._-]+\.(?:jpe?g|png|gif|webp|bmp|tiff?)$",
     re.IGNORECASE,
 )
 
 
+def _should_drop_image_by_label(caption: str, alt: str) -> bool:
+    """Return True ONLY for known UI icon labels or author avatars."""
+    for candidate in (caption, alt):
+        text = (candidate or "").strip()
+        if text and _UI_ICON_CAPTION_RE.search(text):
+            return True
+    return False
+
+
 def _is_junk_figcaption(caption: str, alt: str) -> bool:
-    """Detect junk figcaptions from carousel/sidebar images."""
-    text = caption or alt
+    """Detect junk figcaptions (UI labels, case-sensitive ALL-CAPS bylines,
+    single short words, CMS auto-alt, URLs, filenames, Shutterstock IDs).
+
+    Case-sensitive on ALL-CAPS so normal mixed-case captions like
+    'A forest in Oregon' are preserved.
+    """
+    text = (caption or alt).strip()
     if not text:
         return False
+    # Case-insensitive UI labels / avatars
+    if _UI_ICON_CAPTION_RE.search(text):
+        return True
+    # Case-sensitive ALL-CAPS short strings (bylines, section stamps)
+    if text.isupper() and 2 <= len(text) <= 30 and any(c.isalpha() for c in text):
+        return True
     # Single word under 15 chars (country labels, navigation)
     if len(text.split()) == 1 and len(text) < 15 and not text[0].isdigit():
         return True
-    return bool(_JUNK_FIGCAPTION_RE.match(text))
+    # CMS auto-alt, URLs, Shutterstock IDs, filenames (including with spaces)
+    if _JUNK_CAPTION_TEXT_RE.match(text):
+        return True
+    return False
 
 # Regex to find <img> tags in HTML
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*?/?>", re.IGNORECASE)
@@ -326,11 +367,26 @@ _IMG_TAG_RE = re.compile(r"<img\b[^>]*?/?>", re.IGNORECASE)
 # Matches both self-closing <graphic .../> and open <graphic ...> (no closing tag)
 _GRAPHIC_TAG_RE = re.compile(r"<graphic\b([^>]*?)/?>", re.IGNORECASE)
 
-# Regex to extract attributes from an <img> tag
-_ATTR_RE = re.compile(r'([\w-]+)\s*=\s*["\']([^"\']*)["\']')
+# Regex to extract attributes from an <img> tag (preserves apostrophes inside double quotes)
+_ATTR_RE = re.compile(r'([\w-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+
+
+def _parse_tag_attrs(tag: str) -> dict[str, str]:
+    """Parse HTML tag attributes, preserving apostrophes in double-quoted values."""
+    attrs: dict[str, str] = {}
+    for m in _ATTR_RE.finditer(tag):
+        val = m.group(2) if m.group(2) is not None else m.group(3)
+        attrs[m.group(1).lower()] = val
+    return attrs
+
 
 # Placeholder prefix used in HTML — replaced with real filenames in epub.py
 IMG_PLACEHOLDER_PREFIX = "__paperboy_img_"
+
+# Honest Paper Boy User-Agent for legitimate JSON APIs and standard fetches
+_PAPERBOY_USER_AGENT = (
+    "Mozilla/5.0 (compatible; PaperBoyNews/1.0; +https://www.paper-boy-news.com)"
+)
 
 # --- Extraction fallback pipeline ---
 
@@ -479,9 +535,18 @@ _TEI_ROW_CLOSE_RE = re.compile(r"</row>", re.IGNORECASE)
 _TEI_CELL_OPEN_RE = re.compile(r"<cell\b([^>]*)>", re.IGNORECASE)
 _TEI_CELL_CLOSE_RE = re.compile(r"</cell>", re.IGNORECASE)
 
-# Nested <figure><figure> from Reuters mobile API
+# Nested <figure><figure> from Reuters mobile API or image processing
 _NESTED_FIGURE_RE = re.compile(
     r"<figure\b[^>]*>\s*<figure\b[^>]*>(.*?)</figure>(.*?)</figure>",
+    re.IGNORECASE | re.DOTALL,
+)
+_FIGCAPTION_BLOCK_RE = re.compile(
+    r"<figcaption\b[^>]*>.*?</figcaption>",
+    re.IGNORECASE | re.DOTALL,
+)
+# Empty <figure ...></figure> or image-less <figure><figcaption>...</figcaption></figure>
+_EMPTY_OR_IMAGELESS_FIGURE_RE = re.compile(
+    r"<figure\b[^>]*>\s*(?:<figcaption\b[^>]*>.*?</figcaption>\s*)*</figure>",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -493,6 +558,20 @@ _CMS_ALT_FIGCAPTION_RE = re.compile(
     r"<figcaption[^>]*>\s*Image may contain\b[^<]*</figcaption>",
     re.IGNORECASE,
 )
+
+
+def _flatten_nested_figures(html: str) -> str:
+    """Flatten nested <figure><figure>...</figure>...</figure> avoiding duplicate figcaptions."""
+    def _merge(match: re.Match) -> str:
+        inner = match.group(1)
+        outer_tail = match.group(2)
+        if _FIGCAPTION_BLOCK_RE.search(inner) and _FIGCAPTION_BLOCK_RE.search(outer_tail):
+            # Prefer the outer source editorial figcaption over inner auto-generated one
+            inner = _FIGCAPTION_BLOCK_RE.sub("", inner)
+        return f"<figure>{inner}{outer_tail}</figure>"
+
+    return _NESTED_FIGURE_RE.sub(_merge, html)
+
 
 # Declarative normalization rules: (compiled_pattern, replacement)
 # Applied sequentially — order matters (e.g. body wrapper must be first).
@@ -508,7 +587,6 @@ _NORMALIZE_RULES: list[tuple[re.Pattern, str]] = [
     (_TEI_ROW_CLOSE_RE, "</tr>"),       # Convert </row> → </tr>
     (_TEI_CELL_OPEN_RE, r"<td\1>"),    # Convert TEI <cell> → <td>
     (_TEI_CELL_CLOSE_RE, "</td>"),      # Convert </cell> → </td>
-    (_NESTED_FIGURE_RE, r"<figure>\1\2</figure>"),  # Flatten nested figures
     # 11. Strip Space.com bare "Article continues below" text node
     (re.compile(r"(?<=>)\s*Article continues below\s*(?=<)", re.IGNORECASE), ""),
     # 12. Strip BBC "Published" bullet list CMS artifact
@@ -2377,6 +2455,8 @@ def _normalize_html(html: str) -> str:
     """
     for pattern, replacement in _NORMALIZE_RULES:
         html = pattern.sub(replacement, html)
+    html = _flatten_nested_figures(html)
+    html = _EMPTY_OR_IMAGELESS_FIGURE_RE.sub("", html)
     return html.strip()
 
 
@@ -2698,14 +2778,153 @@ def _recover_images_from_json(raw_html: str, page_url: str) -> list[str]:
         if not url or url in seen or _should_skip_image(url):
             continue
         seen.add(url)
-        # Sanitize alt/caption for HTML attributes
-        alt = _html_mod.escape(alt or "", quote=True)
-        tag = f'<img src="{url}" alt="{alt}"/>'
+        # Sanitize alt and pass editorial caption as title="..." for <figcaption>
+        alt_esc = _html_mod.escape(alt or "", quote=True)
+        if caption:
+            cap_esc = _html_mod.escape(caption, quote=True)
+            tag = f'<img src="{url}" alt="{alt_esc}" title="{cap_esc}"/>'
+        else:
+            tag = f'<img src="{url}" alt="{alt_esc}"/>'
         img_tags.append(tag)
 
     if img_tags:
         logger.debug("Recovered %d image(s) from JSON data for %s", len(img_tags), page_url)
     return img_tags
+
+
+# Max images to recover from raw HTML containers (matches _JSON_IMAGE_CAP)
+_HTML_IMAGE_RECOVERY_CAP = 5
+
+# Max raw image download size (10 MB)
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+_PICTURE_BLOCK_RE = re.compile(
+    r"<picture\b[^>]*>(.*?)</picture>",
+    re.IGNORECASE | re.DOTALL,
+)
+_SOURCE_TAG_RE = re.compile(r"<source\b[^>]*?/?>", re.IGNORECASE)
+
+
+def _pick_best_srcset_url(srcset: str) -> str:
+    """Pick the best e-reader resolution URL from an HTML srcset string.
+
+    Handles CDN transform URLs containing commas (e.g. w_800,q_auto) by
+    splitting only on comma-whitespace or comma before a new URL start.
+    """
+    if not srcset or not srcset.strip():
+        return ""
+    candidates: list[tuple[float, str]] = []
+    for part in re.split(r",\s+(?=\S)|,(?=https?://|/|//)", srcset.strip()):
+        tokens = part.strip().split()
+        if not tokens:
+            continue
+        url = tokens[0].rstrip(",")
+        if not url or url.lower().startswith("data:"):
+            continue
+        score = 1.0
+        if len(tokens) >= 2:
+            desc = tokens[1].lower()
+            if desc.endswith("w"):
+                try:
+                    w = float(desc[:-1])
+                    # Prefer ~600-1200w without pulling huge 4000w originals
+                    score = w if w <= 1200 else 1200.0 + (1.0 / w)
+                except ValueError:
+                    pass
+            elif desc.endswith("x"):
+                try:
+                    score = float(desc[:-1]) * 600.0
+                except ValueError:
+                    pass
+        candidates.append((score, url))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _resolve_image_url(src: str, page_url: str = "") -> str:
+    """Decode entities and resolve protocol-relative / relative image URLs."""
+    if not src:
+        return ""
+    src = _html_mod.unescape(src.strip())
+    if not src or src.lower().startswith(("data:", "javascript:", "blob:")):
+        return ""
+    if src.startswith("//"):
+        if page_url:
+            return urljoin(page_url, src)
+        return "https:" + src
+    if not src.startswith(("http://", "https://")):
+        if page_url:
+            return urljoin(page_url, src)
+        return ""
+    return src
+
+
+def _extract_src_from_attrs(attrs: dict[str, str], page_url: str = "") -> str:
+    """Extract and resolve the best image URL from tag attributes."""
+    for key in ("data-src", "data-lazy-src", "data-original"):
+        val = _resolve_image_url(attrs.get(key, ""), page_url)
+        if val:
+            return val
+    for key in ("data-srcset",):
+        picked = _pick_best_srcset_url(attrs.get(key, ""))
+        val = _resolve_image_url(picked, page_url)
+        if val:
+            return val
+    val = _resolve_image_url(attrs.get("src", ""), page_url)
+    if val:
+        return val
+    picked = _pick_best_srcset_url(attrs.get("srcset", ""))
+    return _resolve_image_url(picked, page_url)
+
+
+def _unwrap_picture_tags(html: str) -> str:
+    """Unwrap <picture> elements, promoting <source srcset> onto <img> if needed."""
+    def _replace_picture(match: re.Match) -> str:
+        inner = match.group(1)
+        img_match = _IMG_TAG_RE.search(inner)
+        if not img_match:
+            # No <img> inside <picture>; try to build one from first <source>
+            for src_match in _SOURCE_TAG_RE.finditer(inner):
+                s_attrs = _parse_tag_attrs(src_match.group(0))
+                best = _pick_best_srcset_url(
+                    s_attrs.get("data-srcset") or s_attrs.get("srcset", "")
+                )
+                if best:
+                    return f'<img src="{_html_mod.escape(best, quote=True)}" />'
+            return ""
+        img_tag = img_match.group(0)
+        img_attrs = _parse_tag_attrs(img_tag)
+        has_img_src = bool(
+            img_attrs.get("data-src")
+            or img_attrs.get("data-lazy-src")
+            or img_attrs.get("data-original")
+            or img_attrs.get("data-srcset")
+            or img_attrs.get("srcset")
+            or (
+                img_attrs.get("src")
+                and not img_attrs["src"].strip().lower().startswith("data:")
+            )
+        )
+        if has_img_src:
+            return img_tag
+        # Promote <source> srcset onto <img> when <img> has missing/data: src
+        for src_match in _SOURCE_TAG_RE.finditer(inner):
+            s_attrs = _parse_tag_attrs(src_match.group(0))
+            best = _pick_best_srcset_url(
+                s_attrs.get("data-srcset") or s_attrs.get("srcset", "")
+            )
+            if best:
+                alt = _html_mod.escape(img_attrs.get("alt", ""), quote=True)
+                title = img_attrs.get("title", "")
+                title_attr = (
+                    f' title="{_html_mod.escape(title, quote=True)}"' if title else ""
+                )
+                return f'<img src="{_html_mod.escape(best, quote=True)}" alt="{alt}"{title_attr}/>'
+        return img_tag
+
+    return _PICTURE_BLOCK_RE.sub(_replace_picture, html)
 
 
 def _recover_images_from_html(extracted: str, raw_html: str, page_url: str = "") -> str:
@@ -2715,15 +2934,9 @@ def _recover_images_from_html(extracted: str, raw_html: str, page_url: str = "")
     elements outside its detected content boundary), parse the original HTML
     for images in content containers and inject them into the extracted content.
 
-    Only runs when the extracted content has 0 images. Recovered images are
-    prepended as bare <img> tags — the normal image pipeline handles download,
-    optimization, filtering (ads, tracking, tiny icons), and <figure> wrapping.
-
-    Args:
-        page_url: The article URL, used to resolve relative image paths
-                  (e.g. Al Jazeera uses /wp-content/uploads/... paths).
-
-    Affected sources: Al Jazeera, Ars Technica, Polygon, Foreign Policy, DW.
+    Supports lazy attributes (data-src, data-lazy-src, data-original), srcset /
+    data-srcset, <picture><source>, and protocol-relative/relative URLs via
+    urljoin. Capped at 5 recovered images.
     """
     # Already has images — no recovery needed
     if _HAS_IMAGE_RE.search(extracted):
@@ -2732,19 +2945,13 @@ def _recover_images_from_html(extracted: str, raw_html: str, page_url: str = "")
     # Try JSON-based extraction first (most precise, structured data)
     json_imgs = _recover_images_from_json(raw_html, page_url)
     if json_imgs:
-        return "\n".join(json_imgs) + "\n" + extracted
+        return "\n".join(json_imgs[:_HTML_IMAGE_RECOVERY_CAP]) + "\n" + extracted
 
     try:
         from lxml import html as lxml_html
         doc = lxml_html.fromstring(raw_html)
     except Exception:
         return extracted
-
-    # Build base URL for resolving relative paths
-    base_url = ""
-    if page_url:
-        parsed = urlparse(page_url)
-        base_url = f"{parsed.scheme}://{parsed.netloc}"
 
     # Try domain-specific xpaths first (more precise, avoids carousel images)
     content_imgs: list = []
@@ -2778,35 +2985,36 @@ def _recover_images_from_html(extracted: str, raw_html: str, page_url: str = "")
     if not content_imgs:
         return extracted
 
-    # Deduplicate, filter, and collect valid image URLs
+    # Deduplicate, filter, and collect valid image URLs (capped at 5)
     seen: set[str] = set()
     img_tags: list[str] = []
     for img in content_imgs:
-        # Try lazy-load attributes first, then standard src
-        src = (
-            img.get("data-src")
-            or img.get("data-lazy-src")
-            or img.get("data-original")
-            or img.get("src")
-            or ""
-        )
-        src = _html_mod.unescape(src.strip())
+        if len(img_tags) >= _HTML_IMAGE_RECOVERY_CAP:
+            break
 
+        img_attrs = {k.lower(): (v or "") for k, v in img.attrib.items()}
+        src = _extract_src_from_attrs(img_attrs, page_url)
+
+        # If inside <picture>, check sibling <source srcset|data-srcset> when <img> had none
         if not src:
-            continue
+            parent = img.getparent()
+            if parent is not None and parent.tag == "picture":
+                for source in parent.findall("source"):
+                    picked = _pick_best_srcset_url(
+                        source.get("data-srcset") or source.get("srcset") or ""
+                    )
+                    src = _resolve_image_url(picked, page_url)
+                    if src:
+                        break
 
-        # Resolve relative URLs (e.g. Al Jazeera /wp-content/uploads/...)
-        if src.startswith("/") and base_url:
-            src = base_url + src
-        elif not src.startswith(("http://", "https://")):
-            continue
-
-        if src in seen or _should_skip_image(src):
+        if not src or src in seen or _should_skip_image(src):
             continue
         seen.add(src)
 
-        alt = img.get("alt") or ""
-        img_tags.append(f'<img src="{src}" alt="{alt}"/>')
+        alt = _html_mod.escape(img.get("alt") or "", quote=True)
+        title = img.get("title") or ""
+        title_attr = f' title="{_html_mod.escape(title, quote=True)}"' if title else ""
+        img_tags.append(f'<img src="{_html_mod.escape(src, quote=True)}" alt="{alt}"{title_attr}/>')
 
     if not img_tags:
         return extracted
@@ -2828,6 +3036,20 @@ def _convert_graphics_to_imgs(html: str) -> str:
     return _GRAPHIC_TAG_RE.sub(r"<img\1/>", html)
 
 
+def _clean_image_text(text: str) -> str:
+    """Unescape and strip known junk/filename/placeholder image text."""
+    cleaned = _html_mod.unescape(text or "").strip()
+    if not cleaned:
+        return ""
+    if (
+        _STOCK_ALT_RE.match(cleaned)
+        or _FILENAME_ALT_RE.match(cleaned)
+        or _JUNK_CAPTION_TEXT_RE.match(cleaned)
+    ):
+        return ""
+    return cleaned
+
+
 def _process_article_images(
     html: str,
     config: Config,
@@ -2837,45 +3059,42 @@ def _process_article_images(
     """Download images from article HTML, optimize them, replace src with placeholders.
 
     Returns (rewritten_html, list_of_ArticleImage).
-    Placeholder src values like __paperboy_img_0__ are replaced with real
-    EPUB filenames later in epub.py.
-
-    Args:
-        article_url: The source article URL, used to resolve relative image
-                     paths (e.g. Al Jazeera's /wp-content/uploads/... paths).
+    Placeholder indices are always derived from len(images) right when appending
+    so index desync is impossible. Cheap checks (cap, URL, dedup, UI icon drop)
+    all run before downloading.
     """
-    # Convert TEI XML <graphic> tags to <img> before processing
+    # Convert TEI XML <graphic> tags to <img> and unwrap <picture><source>
     html = _convert_graphics_to_imgs(html)
+    html = _unwrap_picture_tags(html)
 
-    # Build base URL for resolving relative image paths
-    base_url = ""
-    if article_url:
-        parsed = urlparse(article_url)
-        base_url = f"{parsed.scheme}://{parsed.netloc}"
-
+    max_images = getattr(config.newspaper, "image_max_per_article", 8)
     images: list[ArticleImage] = []
-    counter = [0]  # mutable counter for the closure
     seen_urls: set[str] = set()  # deduplicate identical images
 
     def _replace_img(match: re.Match) -> str:
+        # Enforce per-article image cap BEFORE downloading
+        if max_images > 0 and len(images) >= max_images:
+            return ""
+
         tag = match.group(0)
-        attrs = dict(_ATTR_RE.findall(tag))
+        attrs = _parse_tag_attrs(tag)
 
-        # Prefer data-src (lazy-loaded images) over src
-        # Decode HTML entities (&amp; → &) — trafilatura's <graphic> tags
-        # emit entity-encoded URLs that fail on CDN-signed images (e.g. Guardian 401s)
-        src = _html_mod.unescape(attrs.get("data-src") or attrs.get("src", ""))
-
-        # Resolve relative URLs (e.g. Al Jazeera /wp-content/uploads/...)
-        if src and src.startswith("/") and base_url:
-            src = base_url + src
-
+        # Resolve image URL (supports lazy attrs, srcset, protocol-relative, relative)
+        src = _extract_src_from_attrs(attrs, article_url)
         if not src or _should_skip_image(src):
             return ""
 
         # Skip duplicate images within the same article
         if src in seen_urls:
             return ""
+
+        # Unescape raw alt/title and drop ONLY known UI icons / avatars BEFORE downloading
+        raw_alt = _html_mod.unescape(attrs.get("alt", "")).strip()
+        raw_title = _html_mod.unescape(attrs.get("title", "")).strip()
+        if _should_drop_image_by_label(raw_title, raw_alt):
+            logger.debug("Skipping UI icon / avatar image: %s", raw_title or raw_alt)
+            return ""
+
         seen_urls.add(src)
 
         image_data = _download_image(src, cache=cache)
@@ -2892,68 +3111,79 @@ def _process_article_images(
         if optimized is None:
             return ""
 
-        idx = counter[0]
-        counter[0] += 1
-
-        alt = attrs.get("alt", "").strip()
-        # Clean internal stock photo filenames / placeholder alt text
-        if alt and (_STOCK_ALT_RE.match(alt) or _FILENAME_ALT_RE.match(alt)):
-            alt = ""
-        title = attrs.get("title", "").strip()
+        # Clean alt & editorial title (prefer title over alt for <figcaption>)
+        alt = _clean_image_text(raw_alt)
+        title = _clean_image_text(raw_title)
         caption = title or (alt if alt.lower() not in _GENERIC_ALT else "")
 
-        if _is_junk_figcaption(caption, alt):
-            logger.debug("Skipping image with junk figcaption: %s", caption or alt)
-            return ""
+        # If caption/alt is junk (1-word label, ALL-CAPS, etc.), clear caption to ""
+        # while KEEPING the photo!
+        if caption and _is_junk_figcaption(caption, ""):
+            caption = ""
 
+        # Derive placeholder index strictly from len(images) right when appending
+        idx = len(images)
         images.append(ArticleImage(data=optimized, alt=alt, caption=caption))
 
         placeholder = f"{IMG_PLACEHOLDER_PREFIX}{idx}__"
-        alt_attr = f' alt="{alt}"' if alt else ""
+        alt_esc = _html_mod.escape(alt, quote=True)
+        alt_attr = f' alt="{alt_esc}"' if alt else ""
 
-        # Build the replacement HTML
         img_tag = f'<img src="{placeholder}"{alt_attr} />'
         if caption:
+            cap_esc = _html_mod.escape(caption)
             return (
                 f"<figure>{img_tag}"
-                f"<figcaption>{caption}</figcaption>"
+                f"<figcaption>{cap_esc}</figcaption>"
                 f"</figure>"
             )
         return f"<figure>{img_tag}</figure>"
 
-    # Replace all <img> tags. Remove empty <figure> wrappers if the image
-    # was filtered out (returns "").
+    # Replace all <img> tags
     new_html = _IMG_TAG_RE.sub(_replace_img, html)
 
-    # Clean up any existing <figure> that now wraps nothing (image was removed)
-    new_html = re.sub(
-        r"<figure>\s*</figure>", "", new_html, flags=re.IGNORECASE
-    )
+    # Flatten nested <figure> tags without duplicating <figcaption>
+    new_html = _flatten_nested_figures(new_html)
 
-    # Flatten nested <figure> tags created when _replace_img wraps an <img>
-    # that was already inside a <figure> from the source HTML
-    new_html = _NESTED_FIGURE_RE.sub(r"<figure>\1\2</figure>", new_html)
+    # Clean up empty <figure ...></figure> and orphaned image-less <figure><figcaption>...</figure>
+    new_html = _EMPTY_OR_IMAGELESS_FIGURE_RE.sub("", new_html)
 
     return new_html, images
 
 
 def _should_skip_image(url: str) -> bool:
-    """Filter out ads, tracking pixels, icons, and logos by URL."""
+    """Filter out ads, tracking pixels, icons, SVGs, favicons, and logos by URL."""
     parsed = urlparse(url)
 
-    netloc = parsed.netloc
+    netloc = parsed.netloc.lower()
     for ad_domain in _AD_DOMAINS_FULL:
         if ad_domain in netloc:
             return True
     if netloc.startswith(_AD_SUBDOMAIN_PREFIXES):
         return True
 
+    path_lower = parsed.path.lower()
+    if path_lower.endswith((".svg", ".ico")):
+        return True
+
     if _SKIP_PATTERNS.search(parsed.path):
         return True
 
     if any(
-        seg in parsed.path
-        for seg in ("/ads/", "/tracking/", "/widgets/", "/social/")
+        seg in path_lower
+        for seg in (
+            "/ads/",
+            "/ad/",
+            "/tracking/",
+            "/widgets/",
+            "/social/",
+            "/avatars/",
+            "/avatar/",
+            "/sprites/",
+            "/icons/",
+            "/badges/",
+            "/buttons/",
+        )
     ):
         return True
 
@@ -2963,7 +3193,11 @@ def _should_skip_image(url: str) -> bool:
 def _download_image(
     url: str, timeout: int = 10, cache: ContentCache | None = None
 ) -> bytes | None:
-    """Download an image from a URL. Returns bytes or None on failure."""
+    """Download an image from a URL. Returns bytes or None on failure.
+
+    Caps download size at 10 MB and rejects non-image Content-Types
+    (such as text/html or image/svg+xml).
+    """
     if not is_safe_url(url):
         return None
 
@@ -2976,10 +3210,27 @@ def _download_image(
     try:
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; PaperBoy/1.0)"},
+            headers={"User-Agent": _PAPERBOY_USER_AGENT},
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = resp.read()
+            ct = (
+                resp.headers.get("Content-Type")
+                if hasattr(resp, "headers") and resp.headers
+                else None
+            )
+            if isinstance(ct, str) and ct.strip():
+                mime = ct.split(";", 1)[0].strip().lower()
+                if not mime.startswith("image/") or mime == "image/svg+xml":
+                    logger.debug("Skipping non-image Content-Type %s for %s", mime, url)
+                    if cache:
+                        cache.set_image(url, None)
+                    return None
+            data = resp.read(_MAX_IMAGE_BYTES + 1)
+            if len(data) > _MAX_IMAGE_BYTES:
+                logger.debug("Skipping oversized image (>%d bytes): %s", _MAX_IMAGE_BYTES, url)
+                if cache:
+                    cache.set_image(url, None)
+                return None
         if cache:
             cache.set_image(url, data)
         return data
@@ -2992,18 +3243,20 @@ def _download_image(
 
 def optimize_image(
     image_data: bytes,
-    max_width: int = 800,
-    max_height: int = 1200,
-    quality: int = 80,
+    max_width: int = 600,
+    max_height: int = 900,
+    quality: int = 72,
     min_dimension: int = 100,
 ) -> bytes | None:
     """Optimize an image for e-reader display.
 
-    Returns optimized JPEG bytes, or None if the image should be skipped
-    (e.g. too small — likely a tracking pixel or icon).
+    Applies EXIF orientation transpose, composites transparent modes onto white
+    (255, 255, 255) before JPEG conversion, and performs a single-pass LANCZOS
+    thumbnail resize. Returns None if too small or invalid.
     """
     try:
         img = Image.open(BytesIO(image_data))
+        img = ImageOps.exif_transpose(img)
     except Exception:
         return None
 
@@ -3011,23 +3264,20 @@ def optimize_image(
     if img.width < min_dimension or img.height < min_dimension:
         return None
 
-    # Convert to RGB if necessary (JPEG doesn't support alpha)
-    if img.mode in ("RGBA", "P", "LA", "PA"):
-        img = img.convert("RGB")
+    # Composite transparent modes onto white background before JPEG conversion
+    if img.mode in ("RGBA", "LA", "PA") or (
+        img.mode == "P" and "transparency" in img.info
+    ):
+        rgba = img.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.split()[3])
+        img = background
     elif img.mode != "RGB":
         img = img.convert("RGB")
 
-    # Resize if too wide
-    if img.width > max_width:
-        ratio = max_width / img.width
-        new_size = (max_width, int(img.height * ratio))
-        img = img.resize(new_size, Image.LANCZOS)
-
-    # Resize if too tall (prevents tall infographics from dominating pages)
-    if img.height > max_height:
-        ratio = max_height / img.height
-        new_size = (int(img.width * ratio), max_height)
-        img = img.resize(new_size, Image.LANCZOS)
+    # Single-pass aspect-preserving resize
+    if img.width > max_width or img.height > max_height:
+        img.thumbnail((max_width, max_height), Image.Resampling.LANCZOS)
 
     # Save as optimized JPEG
     output = BytesIO()

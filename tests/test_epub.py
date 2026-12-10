@@ -276,3 +276,172 @@ class TestGroupSectionsByCategory:
         groups = _group_sections_by_category(sections)
         assert len(groups) == 1
         assert groups[0][0] == "Tech"
+
+
+# --- Hardening, HTML escaping, CSS, image dedup & safety net ---
+
+
+class TestEpubHardening:
+    def test_html_escapes_all_metadata(self):
+        """Special HTML characters in titles, authors, sections, and categories are escaped."""
+        config = Config(
+            newspaper=NewspaperConfig(title="Daily & <Weekly>"),
+            feeds=[FeedConfig(name="Tech & <Sci>", url="https://example.com/rss")],
+            delivery=DeliveryConfig(method="local"),
+        )
+        sections = [
+            Section(
+                name="Tech & <Sci>",
+                category="R&D <News>",
+                articles=[
+                    Article(
+                        title="AT&T & <script>alert(1)</script> Merger",
+                        url="https://example.com/1",
+                        author="Alice & <Bob>",
+                        date="2026-05-01",
+                        html_content="<p>Clean body paragraph.</p>",
+                    )
+                ],
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "escaped.epub"
+            build_epub(sections, config, date(2026, 5, 1), output)
+            with zipfile.ZipFile(output) as z:
+                front = z.read("EPUB/front_page.xhtml").decode("utf-8")
+                cat = z.read("EPUB/category_00.xhtml").decode("utf-8")
+                art = z.read("EPUB/article_001.xhtml").decode("utf-8")
+
+            assert "Daily &amp; &lt;Weekly&gt;" in front
+            assert "R&amp;D &lt;News&gt;" in front
+            assert "Tech &amp; &lt;Sci&gt;" in front
+            assert "AT&amp;T &amp; &lt;script&gt;alert(1)&lt;/script&gt; Merger" in front
+            assert "<script>" not in front
+
+            assert "R&amp;D &lt;NEWS&gt;" in cat
+            assert "Tech &amp; &lt;Sci&gt;" in cat
+
+            assert "AT&amp;T &amp; &lt;script&gt;alert(1)&lt;/script&gt; Merger" in art
+            assert "Alice &amp; &lt;Bob&gt;" in art
+            assert "Tech &amp; &lt;Sci&gt;" in art
+            assert "<script>" not in art
+
+    def test_omits_empty_article_meta(self):
+        """When an article has neither author nor date, <p class='article-meta'> is omitted."""
+        sections = [
+            Section(
+                name="News",
+                articles=[
+                    Article(
+                        title="No Meta Story",
+                        url="https://example.com/1",
+                        author=None,
+                        date=None,
+                        html_content="<p>Just body text.</p>",
+                    )
+                ],
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "nometa.epub"
+            build_epub(sections, _make_config(), date(2026, 5, 1), output)
+            with zipfile.ZipFile(output) as z:
+                art = z.read("EPUB/article_001.xhtml").decode("utf-8")
+            assert 'class="article-meta"' not in art
+
+    def test_no_duplicate_cover_xhtml(self):
+        """book.set_cover(..., create_page=False) prevents duplicate cover.xhtml."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "cover.epub"
+            build_epub(_make_sections(), _make_config(), date(2026, 5, 1), output)
+            with zipfile.ZipFile(output) as z:
+                names = z.namelist()
+            assert "EPUB/cover_page.xhtml" in names
+            assert "EPUB/cover.xhtml" not in names
+
+    def test_deduplicates_identical_images_by_sha256(self):
+        """Identical ArticleImage bytes across articles are embedded once and shared."""
+        from io import BytesIO
+        from PIL import Image
+        from paper_boy.feeds import IMG_PLACEHOLDER_PREFIX, ArticleImage
+
+        buf = BytesIO()
+        Image.new("RGB", (200, 200), "navy").save(buf, format="JPEG")
+        same_bytes = buf.getvalue()
+
+        sections = [
+            Section(
+                name="News",
+                articles=[
+                    Article(
+                        title="Story 1",
+                        url="https://example.com/1",
+                        html_content=f'<figure><img src="{IMG_PLACEHOLDER_PREFIX}0__" alt="A"/></figure>',
+                        images=[ArticleImage(data=same_bytes, alt="A")],
+                    ),
+                    Article(
+                        title="Story 2",
+                        url="https://example.com/2",
+                        html_content=f'<figure><img src="{IMG_PLACEHOLDER_PREFIX}0__" alt="B"/></figure>',
+                        images=[ArticleImage(data=same_bytes, alt="B")],
+                    ),
+                ],
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "dedup.epub"
+            build_epub(sections, _make_config(), date(2026, 5, 1), output)
+            with zipfile.ZipFile(output) as z:
+                article_imgs = [n for n in z.namelist() if n.startswith("EPUB/images/article_")]
+                art1 = z.read("EPUB/article_001.xhtml").decode("utf-8")
+                art2 = z.read("EPUB/article_002.xhtml").decode("utf-8")
+
+            assert len(article_imgs) == 1
+            assert "images/article_001_01.jpg" in art1
+            assert "images/article_001_01.jpg" in art2
+
+    def test_strips_unreplaced_placeholder_img_tags(self):
+        """Safety net removes any stray __paperboy_img_N__ <img> tags."""
+        from paper_boy.feeds import IMG_PLACEHOLDER_PREFIX
+
+        sections = [
+            Section(
+                name="News",
+                articles=[
+                    Article(
+                        title="Broken Placeholder",
+                        url="https://example.com/1",
+                        html_content=(
+                            "<p>Intro.</p>"
+                            f'<figure><img src="{IMG_PLACEHOLDER_PREFIX}99__" alt="Orphan" /></figure>'
+                            "<p>Outro.</p>"
+                        ),
+                        images=[],
+                    )
+                ],
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output = Path(tmpdir) / "orphan.epub"
+            build_epub(sections, _make_config(), date(2026, 5, 1), output)
+            with zipfile.ZipFile(output) as z:
+                art = z.read("EPUB/article_001.xhtml").decode("utf-8")
+            assert IMG_PLACEHOLDER_PREFIX not in art
+            assert "<img" not in art
+            assert "Intro." in art
+            assert "Outro." in art
+
+    def test_stylesheet_includes_dark_mode_tables_lists_code_and_indent_reset(self):
+        from paper_boy.epub import STYLESHEET
+
+        assert "prefers-color-scheme: dark" in STYLESHEET
+        assert "table {" in STYLESHEET
+        assert "ul, ol {" in STYLESHEET
+        assert "white-space: pre-wrap;" in STYLESHEET
+        assert "word-break: break-word;" in STYLESHEET
+        assert "h2 + p" in STYLESHEET
+        assert "blockquote + p" in STYLESHEET
+        assert "#1a1a1a" not in STYLESHEET
+        assert "#222" not in STYLESHEET
+        assert "#333" not in STYLESHEET
+        assert "#999" not in STYLESHEET

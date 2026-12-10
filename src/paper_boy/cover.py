@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import html as _html_mod
 import logging
-import textwrap
+import re
 from datetime import date
 from io import BytesIO
 from pathlib import Path
@@ -33,6 +34,17 @@ INNER_MARGIN = 50
 
 # Bundled font path (Playfair Display, OFL-licensed variable font)
 _BUNDLED_FONT = Path(__file__).parent / "fonts" / "PlayfairDisplay.ttf"
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _clean_text(text: str) -> str:
+    """Strip HTML tags, unescape HTML entities, and collapse whitespace."""
+    if not text:
+        return ""
+    cleaned = _HTML_TAG_RE.sub("", text)
+    cleaned = _html_mod.unescape(cleaned)
+    return " ".join(cleaned.split())
 
 
 def _load_font(
@@ -97,6 +109,97 @@ def _draw_text_centered(
     return y + text_height
 
 
+def _truncate_line_to_width(
+    draw: ImageDraw.ImageDraw,
+    line: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+) -> str:
+    """Append '…' and trim words/characters until the line fits max_width."""
+    ellipsis = "\u2026"
+    candidate = line.rstrip(" ,;:-") + ellipsis
+    if draw.textlength(candidate, font=font) <= max_width:
+        return candidate
+
+    # Drop trailing words first for clean breaks
+    words = line.split()
+    while len(words) > 1:
+        words.pop()
+        candidate = " ".join(words).rstrip(" ,;:-") + ellipsis
+        if draw.textlength(candidate, font=font) <= max_width:
+            return candidate
+
+    # Single overly long word — trim characters
+    base = words[0] if words else line
+    while len(base) > 1:
+        base = base[:-1]
+        candidate = base.rstrip(" ,;:-") + ellipsis
+        if draw.textlength(candidate, font=font) <= max_width:
+            return candidate
+    return ellipsis
+
+
+def _wrap_text_pixels(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width: int,
+    max_lines: int = 3,
+) -> list[str]:
+    """Pixel-accurate word wrapping using draw.textlength() with '…' truncation."""
+    cleaned = _clean_text(text)
+    if not cleaned or max_lines <= 0:
+        return []
+
+    words = cleaned.split()
+    lines: list[str] = []
+    current = ""
+    truncated = False
+
+    for i, word in enumerate(words):
+        if not current:
+            if draw.textlength(word, font=font) <= max_width:
+                current = word
+            else:
+                # Single word wider than max_width — truncate it on this line
+                if len(lines) + 1 >= max_lines:
+                    lines.append(_truncate_line_to_width(draw, word, font, max_width))
+                    truncated = False  # already ellipsized
+                    current = ""
+                    break
+                lines.append(_truncate_line_to_width(draw, word, font, max_width))
+                current = ""
+        else:
+            candidate = f"{current} {word}"
+            if draw.textlength(candidate, font=font) <= max_width:
+                current = candidate
+            else:
+                lines.append(current)
+                if len(lines) >= max_lines:
+                    truncated = True
+                    current = ""
+                    break
+                if draw.textlength(word, font=font) <= max_width:
+                    current = word
+                else:
+                    if len(lines) + 1 >= max_lines:
+                        lines.append(_truncate_line_to_width(draw, word, font, max_width))
+                        current = ""
+                        break
+                    lines.append(_truncate_line_to_width(draw, word, font, max_width))
+                    current = ""
+
+    if current and len(lines) < max_lines:
+        lines.append(current)
+    elif current and len(lines) >= max_lines:
+        truncated = True
+
+    if truncated and lines:
+        lines[-1] = _truncate_line_to_width(draw, lines[-1], font, max_width)
+
+    return lines
+
+
 def _wrap_and_draw(
     draw: ImageDraw.ImageDraw,
     y: int,
@@ -108,12 +211,8 @@ def _wrap_and_draw(
     line_spacing: int = 4,
     centered: bool = False,
 ) -> int:
-    """Word-wrap text to fit max_width and draw it. Returns y after last line."""
-    # Estimate chars per line from font metrics
-    avg_char_width = draw.textlength("x", font=font)
-    wrap_width = max(10, int(max_width / avg_char_width))
-    wrapped = textwrap.fill(text, width=wrap_width)
-    lines = wrapped.split("\n")[:max_lines]
+    """Word-wrap text pixel-accurately to fit max_width and draw it."""
+    lines = _wrap_text_pixels(draw, text, font, max_width, max_lines=max_lines)
 
     for line in lines:
         line_bbox = draw.textbbox((0, 0), line, font=font)
@@ -137,11 +236,8 @@ def _measure_text_height(
     max_lines: int = 3,
     line_spacing: int = 4,
 ) -> int:
-    """Measure the height of word-wrapped text without drawing."""
-    avg_char_width = draw.textlength("x", font=font)
-    wrap_width = max(10, int(max_width / avg_char_width))
-    wrapped = textwrap.fill(text, width=wrap_width)
-    lines = wrapped.split("\n")[:max_lines]
+    """Measure the pixel-accurate height of wrapped text without drawing."""
+    lines = _wrap_text_pixels(draw, text, font, max_width, max_lines=max_lines)
     total = 0
     for line in lines:
         bbox = draw.textbbox((0, 0), line, font=font)
@@ -167,6 +263,8 @@ def generate_cover(
     if issue_date is None:
         issue_date = date.today()
 
+    clean_title = _clean_text(title) or "Morning Digest"
+
     img = Image.new("RGB", (COVER_WIDTH, COVER_HEIGHT), BG_COLOR)
     draw = ImageDraw.Draw(img)
 
@@ -181,11 +279,11 @@ def generate_cover(
     usable_masthead = COVER_WIDTH - 2 * MARGIN
     masthead_size = 46
     masthead_font = _load_font(masthead_size, "ExtraBold")
-    title_w = draw.textlength(title, font=masthead_font)
+    title_w = draw.textlength(clean_title, font=masthead_font)
     while title_w > usable_masthead and masthead_size > 20:
         masthead_size -= 2
         masthead_font = _load_font(masthead_size, "ExtraBold")
-        title_w = draw.textlength(title, font=masthead_font)
+        title_w = draw.textlength(clean_title, font=masthead_font)
 
     y = MARGIN
 
@@ -196,7 +294,7 @@ def generate_cover(
     y += 16
 
     # Newspaper title (centered, large)
-    y = _draw_text_centered(draw, y, title, masthead_font, TEXT_COLOR)
+    y = _draw_text_centered(draw, y, clean_title, masthead_font, TEXT_COLOR)
     y += 8
 
     # Date line (centered)
@@ -213,7 +311,7 @@ def generate_cover(
     y += 20
 
     # === Headlines ===
-    # Every source appears with at least one article.  Remaining space is
+    # Every source appears with at least one article. Remaining space is
     # filled round-robin so no single source dominates the cover.
     has_categories = any(
         s.category and s.category != "Custom" for s in sections if s.articles
@@ -224,11 +322,13 @@ def generate_cover(
     for section in sections:
         if not section.articles:
             continue
-        cat = section.category if has_categories and section.category else ""
-        source_groups.append((cat, section.name, list(section.articles)))
+        cat = _clean_text(section.category) if has_categories and section.category else ""
+        source_groups.append((cat, _clean_text(section.name), list(section.articles)))
 
     usable_width = COVER_WIDTH - 2 * INNER_MARGIN
-    y_max = COVER_HEIGHT - 100
+    footer_y = COVER_HEIGHT - MARGIN
+    # Strict footer collision guard: stay cleanly above the top footer rule (footer_y - 5)
+    y_max = footer_y - 20
 
     if source_groups:
         lead_cat = source_groups[0][0]
@@ -311,7 +411,18 @@ def generate_cover(
         prev_src = lead_src
 
         for cat, src, article in all_articles[1:]:
-            if y > y_max:
+            # Pre-check full block height so no headline can collide with the footer
+            block_h = 0
+            if cat and cat != prev_cat:
+                block_h += 22
+            if src != prev_src:
+                block_h += 14
+            block_h += _measure_text_height(
+                draw, article.title, headline_font, usable_width,
+                max_lines=2, line_spacing=3,
+            )
+            block_h += 6
+            if y + block_h > y_max:
                 break
 
             # Category label when category changes
@@ -348,7 +459,6 @@ def generate_cover(
     # === Footer ===
 
     # Bottom double rule
-    footer_y = COVER_HEIGHT - MARGIN
     draw.line(
         [(MARGIN, footer_y - 5), (COVER_WIDTH - MARGIN, footer_y - 5)],
         fill=ACCENT_COLOR, width=1,
@@ -364,7 +474,7 @@ def generate_cover(
         try:
             logo = Image.open(logo_path).convert("RGBA")
             logo_size = 24
-            logo.thumbnail((logo_size, logo_size), Image.LANCZOS)
+            logo.thumbnail((logo_size, logo_size), Image.Resampling.LANCZOS)
             # Center horizontally and vertically in remaining space below rule
             logo_x = (COVER_WIDTH - logo.width) // 2
             space_below_rule = COVER_HEIGHT - (footer_y + 3)  # 3 = thick rule height
@@ -373,7 +483,7 @@ def generate_cover(
         except Exception:
             pass  # Skip logo if anything goes wrong
 
-    # Output as JPEG
+    # Output as optimized JPEG
     output = BytesIO()
-    img.save(output, format="JPEG", quality=90)
+    img.save(output, format="JPEG", quality=82, optimize=True)
     return output.getvalue()
