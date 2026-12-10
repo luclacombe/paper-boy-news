@@ -930,16 +930,23 @@ class TestStripDuplicateTitle:
         assert "<h1>" not in result
 
     def test_containment_match_heading_in_title(self):
-        """Heading text contained in title matches (title may be longer)."""
-        html = "<h1>Breaking News</h1><p>Body.</p>"
-        result = _strip_duplicate_title(html, "Breaking News: A Major Story")
+        """Heading text (>= 15 chars, >= 55% length) contained in title matches."""
+        html = "<h1>Climate Summit Reaches Deal</h1><p>Body.</p>"
+        result = _strip_duplicate_title(html, "Climate Summit Reaches Deal: Full Report")
         assert "<h1>" not in result
 
     def test_containment_match_title_in_heading(self):
-        """Title contained in heading matches (heading may have extra text)."""
-        html = "<h1>Breaking News: A Major Story Unfolds</h1><p>Body.</p>"
-        result = _strip_duplicate_title(html, "Breaking News")
+        """Title (>= 15 chars, >= 55% length) contained in heading matches."""
+        html = "<h1>Climate Summit Reaches Deal in Paris</h1><p>Body.</p>"
+        result = _strip_duplicate_title(html, "Climate Summit Reaches Deal")
         assert "<h1>" not in result
+
+    def test_short_subheading_inside_long_title_preserved(self):
+        """Short section subheadings (< 15 chars or < 55% length) must NOT be stripped."""
+        html = "<h2>Oil</h2><p>Body.</p><h2>Breaking News</h2><p>More.</p>"
+        result = _strip_duplicate_title(html, "Breaking News: How Oil Prices Reshape Global Markets")
+        assert "<h2>Oil</h2>" in result
+        assert "<h2>Breaking News</h2>" in result
 
     def test_no_match_preserves_heading(self):
         """Non-matching heading is preserved."""
@@ -3254,9 +3261,559 @@ class TestRecoverImagesFromJson:
         assert "Article text" in result
 
 
+# --- New Source Handlers: ESPN Core API & WordPress REST API ---
+
+
+class TestFetchEspnFeed:
+    def _make_espn_payload(self, now_iso: str, old_iso: str):
+        story_body = "<p>" + " ".join(["basketball"] * 250) + "</p>"
+        return {
+            "headlines": [
+                {
+                    "headline": "Lakers clinch playoff berth",
+                    "byline": "Dave  McMenamin",
+                    "published": now_iso,
+                    "premium": False,
+                    "links": {"web": {"href": "https://www.espn.com/nba/story/_/id/1"}},
+                    "story": story_body,
+                    "images": [
+                        {
+                            "url": "https://a.espncdn.com/photo/lakers.jpg",
+                            "alt": "Players celebrate",
+                            "caption": "Lakers celebrate win in Los Angeles",
+                        }
+                    ],
+                },
+                {
+                    "headline": "ESPN+ Exclusive Scouting Report",
+                    "byline": "Insider Staff",
+                    "published": now_iso,
+                    "premium": True,
+                    "links": {"web": {"href": "https://www.espn.com/nba/insider/story/2"}},
+                    "story": story_body,
+                },
+                {
+                    "headline": "Video clip with no story body",
+                    "published": now_iso,
+                    "premium": False,
+                    "links": {"web": {"href": "https://www.espn.com/nba/story/3"}},
+                    "story": "",
+                },
+                {
+                    "headline": "Stale story from last month",
+                    "published": old_iso,
+                    "premium": False,
+                    "links": {"web": {"href": "https://www.espn.com/nba/story/4"}},
+                    "story": story_body,
+                },
+            ]
+        }
+
+    @patch("paper_boy.feeds._download_image")
+    @patch("paper_boy.feeds._fetch_json_api")
+    def test_fetches_free_espn_stories_skips_premium_stale_and_excluded(
+        self, mock_api, mock_dl, local_config
+    ):
+        from datetime import datetime, timedelta, timezone
+        from io import BytesIO
+        from PIL import Image
+        from paper_boy.config import FeedConfig
+
+        buf = BytesIO()
+        Image.new("RGB", (300, 200), "blue").save(buf, format="JPEG")
+        mock_dl.return_value = buf.getvalue()
+
+        now = datetime.now(timezone.utc)
+        now_iso = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_iso = (now - timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        mock_api.return_value = self._make_espn_payload(now_iso, old_iso)
+
+        feed_cfg = FeedConfig(
+            name="ESPN",
+            url="https://content.core.api.espn.com/v1/sports/news?limit=20",
+            category="Sports",
+        )
+        feeds._reset_feed_entry_info()
+        section = _fetch_single_feed(feed_cfg, local_config)
+
+        assert len(section.articles) == 1
+        art = section.articles[0]
+        assert art.title == "Lakers clinch playoff berth"
+        assert art.author == "Dave McMenamin"  # double spaces collapsed
+        assert len(art.images) == 1
+        assert "Lakers celebrate win" in art.html_content
+
+        # Real _feed_entry_info recorded
+        info = feeds._feed_entry_info[feed_cfg.url]
+        assert info.total_entries == 4
+        assert info.fresh_24h == 1
+        assert info.attempted == 1
+
+    @patch("paper_boy.feeds._fetch_json_api")
+    def test_espn_uses_content_cache_and_exclude_urls(self, mock_api, make_config):
+        from datetime import datetime, timedelta, timezone
+        from paper_boy.config import FeedConfig
+
+        now_iso = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_iso = (datetime.now(timezone.utc) - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        mock_api.return_value = self._make_espn_payload(now_iso, old_iso)
+
+        config = make_config(include_images=False)
+        feed_cfg = FeedConfig(
+            name="ESPN",
+            url="https://content.core.api.espn.com/v1/sports/news?limit=20",
+        )
+        cache = ContentCache()
+        sec1 = _fetch_single_feed(feed_cfg, config, cache=cache)
+        sec2 = _fetch_single_feed(
+            feed_cfg,
+            config,
+            cache=cache,
+            exclude_urls={"https://www.espn.com/nba/story/_/id/1"},
+        )
+        assert len(sec1.articles) == 1
+        assert len(sec2.articles) == 0
+        mock_api.assert_called_once()  # second run served from cache
+        assert feeds._feed_entry_info[feed_cfg.url].attempted == 0
+
+
+class TestFetchWpJsonFeed:
+    def _make_wp_posts(self, now_gmt: str, old_gmt: str):
+        body = "<p>" + " ".join(["climate"] * 250) + "</p>"
+        return [
+            {
+                "title": {"rendered": "Solar &#8217;s <em>Record</em> Year"},
+                "link": "https://insideclimatenews.org/news/2026/solar-record/",
+                "date_gmt": now_gmt,
+                "content": {"rendered": body},
+                "_embedded": {
+                    "author": [{"name": "By  Marianne  Lavelle"}],
+                    "wp:featuredmedia": [
+                        {
+                            "source_url": "https://insideclimatenews.org/wp-content/uploads/solar.jpg",
+                            "alt_text": "Solar array",
+                            "caption": {"rendered": "<p>Utility solar array in Nevada.</p>"},
+                        }
+                    ],
+                },
+            },
+            {
+                "title": {"rendered": "Correction: Old emission figure"},
+                "link": "https://insideclimatenews.org/news/2026/correction/",
+                "date_gmt": now_gmt,
+                "content": {"rendered": body},
+                "_embedded": {},
+            },
+            {
+                "title": {"rendered": "Stale climate post"},
+                "link": "https://insideclimatenews.org/news/2025/stale/",
+                "date_gmt": old_gmt,
+                "content": {"rendered": body},
+                "_embedded": {},
+            },
+        ]
+
+    @patch("paper_boy.feeds._download_image")
+    @patch("paper_boy.feeds._fetch_json_api")
+    def test_fetches_wp_posts_with_embedded_author_and_featured_media(
+        self, mock_api, mock_dl, local_config
+    ):
+        from datetime import datetime, timedelta, timezone
+        from io import BytesIO
+        from PIL import Image
+        from paper_boy.config import FeedConfig
+
+        buf = BytesIO()
+        Image.new("RGB", (300, 200), "green").save(buf, format="JPEG")
+        mock_dl.return_value = buf.getvalue()
+
+        now = datetime.now(timezone.utc)
+        now_gmt = (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S")
+        old_gmt = (now - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%S")
+        mock_api.return_value = self._make_wp_posts(now_gmt, old_gmt)
+
+        feed_cfg = FeedConfig(
+            name="Inside Climate News",
+            url="https://insideclimatenews.org/wp-json/wp/v2/posts?per_page=15&_embed",
+            category="Environment & Climate",
+        )
+        feeds._reset_feed_entry_info()
+        cache = ContentCache()
+        section = _fetch_single_feed(feed_cfg, local_config, cache=cache)
+
+        assert len(section.articles) == 1
+        art = section.articles[0]
+        assert art.title == "Solar \u2019s Record Year"  # HTML tags stripped + entity unescaped
+        assert art.author == "Marianne Lavelle"
+        assert len(art.images) == 1
+        assert "Utility solar array in Nevada." in art.html_content
+
+        info = feeds._feed_entry_info[feed_cfg.url]
+        assert info.total_entries == 3
+        assert info.fresh_24h == 1
+        assert info.attempted == 1
+
+
+# --- Smart RSS-First Fast Path & Immediate Rich RSS Fallback ---
+
+
+class TestRssFirstFastPath:
+    @patch("paper_boy.feeds._extract_article_content")
+    def test_rss_first_domain_skips_page_fetch_when_rss_is_rich(
+        self, mock_extract, make_config
+    ):
+        config = make_config(include_images=False)
+        rich_body = "<p>" + " ".join(["policy"] * 220) + "</p>"
+        entry = _make_feed_entry(
+            title="Congress Passes Budget Bill",
+            link="https://www.politico.com/news/2026/05/budget-bill",
+            content=[{"value": rich_body}],
+        )
+        article = _extract_article(entry, config)
+        assert article is not None
+        assert "policy" in article.html_content
+        mock_extract.assert_not_called()
+
+    @patch("paper_boy.feeds._extract_article_content", return_value=_LONG_CONTENT)
+    def test_rss_first_domain_fetches_page_when_rss_truncated(
+        self, mock_extract, make_config
+    ):
+        config = make_config(include_images=False)
+        truncated_body = "<p>" + " ".join(["policy"] * 220) + " Read more...</p>"
+        entry = _make_feed_entry(
+            title="Truncated Politico Story",
+            link="https://www.politico.com/news/2026/05/truncated",
+            content=[{"value": truncated_body}],
+        )
+        article = _extract_article(entry, config)
+        assert article is not None
+        mock_extract.assert_called_once()
+
+    @patch("paper_boy.feeds._extract_via_archive")
+    @patch("paper_boy.feeds._fetch_page")
+    @patch("paper_boy.feeds._trafilatura_extract", return_value=None)
+    def test_standard_feed_falls_back_immediately_to_rich_rss_on_s1_none(
+        self, mock_s1, mock_fetch_page, mock_archive, make_config
+    ):
+        """When S1 returns None and RSS has >= 250 clean non-truncated words, skip S1.5-S4."""
+        config = make_config(include_images=False)
+        rich_body = "<p>" + " ".join(["journalism"] * 260) + "</p>"
+        entry = _make_feed_entry(
+            title="Standard Full RSS Story",
+            link="https://example-news.org/2026/full-story",
+            content=[{"value": rich_body}],
+        )
+        article = _extract_article(entry, config)
+        assert article is not None
+        assert "journalism" in article.html_content
+        mock_fetch_page.assert_not_called()
+        mock_archive.assert_not_called()
+
+
+# --- Skip Sentinel, Exclude URLs, FeedObservation & Real Freshness ---
+
+
+class TestSkipSentinelAndObservations:
+    @patch("paper_boy.feeds.trafilatura.extract", return_value=_LONG_CONTENT)
+    @patch("paper_boy.feeds.trafilatura.fetch_url", return_value="<html></html>")
+    @patch("paper_boy.feeds.feedparser.parse")
+    def test_intentional_skips_and_exclude_urls_never_trigger_abort_or_attempted(
+        self, mock_parse, mock_fetch, mock_ext, make_config
+    ):
+        """5 excluded/video/PDF/YouTube/promo entries before a real article do NOT abort feed."""
+        entries = [
+            _make_feed_entry(title="Excluded 1", link="https://example.com/excluded-1"),
+            _make_feed_entry(title="Video", link="https://example.com/videos/clip-1"),
+            _make_feed_entry(title="PDF", link="https://example.com/report.pdf"),
+            _make_feed_entry(title="YT", link="https://youtu.be/abc123"),
+            _make_feed_entry(title="Best Promo Codes for May", link="https://example.com/deals"),
+            _make_feed_entry(title="Real Article", link="https://example.com/real-article"),
+        ]
+        mock_parse.return_value = _make_parsed_feed(entries=entries)
+        config = make_config(include_images=False)
+
+        sections = fetch_feeds(config, exclude_urls={"https://example.com/excluded-1"})
+        assert len(sections) == 1
+        assert len(sections[0].articles) == 1
+        assert sections[0].articles[0].title == "Real Article"
+
+        obs = feeds.get_feed_observations()
+        assert len(obs) == 1
+        assert obs[0].attempted == 1
+        assert obs[0].extracted == 1
+        assert obs[0].failed is False
+        assert obs[0].error is None
+
+    def test_observation_always_recorded_on_unexpected_exception(self, make_config):
+        from paper_boy.config import FeedConfig
+
+        config = make_config(
+            feeds=[
+                FeedConfig(name="Broken Feed", url="https://broken.example.com/rss"),
+                FeedConfig(name="Good Feed", url="https://good.example.com/rss"),
+            ]
+        )
+
+        def _fake_single(feed_cfg, cfg, **kw):
+            if "broken" in feed_cfg.url:
+                raise RuntimeError("boom network exploded")
+            return Section(
+                name=feed_cfg.name,
+                articles=[Article(title="OK", url="https://good.example.com/1", html_content=_LONG_CONTENT, word_count=250)],
+            )
+
+        with patch("paper_boy.feeds._fetch_single_feed", side_effect=_fake_single):
+            sections = fetch_feeds(config)
+
+        assert len(sections) == 1
+        obs = feeds.get_feed_observations()
+        assert len(obs) == 2
+        assert obs[0].feed_name == "Broken Feed"
+        assert obs[0].failed is True
+        assert "boom network exploded" in (obs[0].error or "")
+        assert obs[1].feed_name == "Good Feed"
+        assert obs[1].failed is False
+
+    @patch("paper_boy.feeds._extract_article")
+    @patch("paper_boy.feeds._fetch_sciam_issue_articles")
+    def test_sciam_computes_real_freshness_not_fabricated(
+        self, mock_issue, mock_extract, local_config
+    ):
+        """Old monthly SciAm issue articles yield fresh_24h=0 instead of len(articles)."""
+        from paper_boy.config import FeedConfig
+
+        mock_issue.return_value = [
+            {
+                "title": "Old Monthly Feature",
+                "slug": "old-monthly-feature",
+                "authors": [{"name": "Ada  Lovelace"}],
+                "date_published": "2020-01-15",
+            }
+        ]
+        mock_extract.return_value = Article(
+            title="Old Monthly Feature",
+            url="https://www.scientificamerican.com/article/old-monthly-feature",
+            html_content=_LONG_CONTENT,
+            word_count=250,
+        )
+        feed_cfg = FeedConfig(name="Scientific American", url="https://www.scientificamerican.com")
+        feeds._reset_feed_entry_info()
+        section = _fetch_single_feed(feed_cfg, local_config)
+
+        assert len(section.articles) == 1
+        info = feeds._feed_entry_info[feed_cfg.url]
+        assert info.total_entries == 1
+        assert info.fresh_24h == 0
+        assert info.fresh_48h == 0
+        assert info.attempted == 1
+
+
+# --- Cache Poisoning Fixes, Extraction Hardening & Pre-Filters ---
+
+
 class TestExtractionHardening:
     def test_is_junk_figcaption_mixed_case_not_dropped(self):
         """Mixed-case multi-word short captions (3-30 chars) are NOT treated as ALL-CAPS junk."""
         assert _is_junk_figcaption("A forest in Oregon", "") is False
         assert _is_junk_figcaption("President Biden speaks", "") is False
         assert _is_junk_figcaption("DAVID BAUDER", "") is True
+
+    def test_bof_cache_hit_retains_metadata_and_images(self, local_config):
+        from io import BytesIO
+        from PIL import Image
+        from paper_boy.config import FeedConfig
+
+        buf = BytesIO()
+        Image.new("RGB", (300, 200), "navy").save(buf, format="JPEG")
+        jpg_bytes = buf.getvalue()
+
+        fusion_json = json.dumps({
+            "content_elements": [
+                {"type": "text", "content": "<p>" + " ".join(["fashion"] * 250) + "</p>"},
+                {
+                    "type": "image",
+                    "url": "https://cdn.bof.example.com/runway.jpg",
+                    "alt_text": "Runway model walking",
+                    "caption": "Milan show finale",
+                },
+            ],
+            "headlines": {"basic": "Milan Fashion Week Recap"},
+            "credits": {"by": [{"name": "Imran  Amed"}]},
+            "display_date": "2026-05-01T10:00:00Z",
+        })
+        homepage = '<html><a href="/articles/milan-recap">Recap</a></html>'
+        article_page = f'<html><script>Fusion.globalContent = {fusion_json}; Fusion.x = 1;</script></html>'
+
+        feed_cfg = FeedConfig(name="BoF", url="https://www.businessoffashion.com/feed")
+        cache = ContentCache()
+
+        def _fetch(url, ua, **kw):
+            return homepage if url == "https://www.businessoffashion.com/" else article_page
+
+        with (
+            patch("paper_boy.feeds._fetch_page", side_effect=_fetch) as mock_fetch,
+            patch("paper_boy.feeds._download_image", return_value=jpg_bytes),
+        ):
+            sec1 = _fetch_bof_feed(feed_cfg, local_config, cache=cache)
+            sec2 = _fetch_bof_feed(feed_cfg, local_config, cache=cache)
+
+        assert len(sec1.articles) == 1
+        assert len(sec2.articles) == 1
+        # Second call hit article cache (article page only fetched once, homepage twice)
+        assert mock_fetch.call_count == 3
+        # Cache hit preserves title, author, date, AND images!
+        assert sec2.articles[0].title == "Milan Fashion Week Recap"
+        assert sec2.articles[0].author == "Imran Amed"
+        assert sec2.articles[0].date == "2026-05-01T10:00:00Z"
+        assert len(sec2.articles[0].images) == 1
+        assert "__paperboy_img_0__" in sec2.articles[0].html_content
+
+    @patch("paper_boy.feeds._trafilatura_extract_from_html")
+    @patch("paper_boy.feeds._fetch_page")
+    def test_pagination_ignores_unrelated_article_paths(self, mock_fetch, mock_traf):
+        raw_page = (
+            '<a href="https://arstechnica.com/other-story/2/">Other Story Page 2</a>'
+            '<a href="https://arstechnica.com/article/2/">Real Page 2</a>'
+        )
+        mock_fetch.return_value = "<html>page 2</html>"
+        mock_traf.return_value = "<p>Real page 2 content.</p>"
+
+        result = _extract_paginated_content("https://arstechnica.com/article/", raw_page, True)
+        assert result is not None
+        assert "Real page 2 content." in result
+        mock_fetch.assert_called_once_with(
+            "https://arstechnica.com/article/2/", feeds._BROWSER_USER_AGENT
+        )
+
+    def test_s15_paywall_teaser_does_not_block_domain(self):
+        _reset_domain_failures()
+        paywall_html = (
+            "<p>Subscribe to unlock this article</p>"
+            "<p>" + " ".join(["word"] * 160) + "</p>"
+        )
+        full_article = "<p>" + " ".join(["article"] * 300) + "</p>"
+        for i in range(3):
+            url = f"https://www.s15-paywall-test.com/story-{i}"
+            with (
+                patch("paper_boy.feeds._trafilatura_extract", return_value=None),
+                patch("paper_boy.feeds._fetch_page", side_effect=["<html>pw</html>", "<html>full</html>"]),
+                patch("paper_boy.feeds._trafilatura_extract_from_html", side_effect=[paywall_html, full_article]),
+                patch("paper_boy.feeds._extract_from_json_ld", return_value=None),
+                patch("paper_boy.feeds._extract_via_archive", return_value=None),
+            ):
+                res = _extract_article_content(url, include_images=False)
+                assert res is not None
+                assert "article" in res
+        assert not _domain_is_blocked("https://www.s15-paywall-test.com/story-4")
+
+    def test_has_paywall_markers_strips_section_junk_first(self):
+        html = (
+            "<p>" + " ".join(["science"] * 250) + "</p>"
+            "<h2>Recommended newsletters for you</h2>"
+            "<p>Subscribe to unlock our special digest</p>"
+        )
+        assert _has_paywall_markers(html, "https://example.com/story") is False
+
+    def test_prefilters_anchor_correction_and_block_promos(self):
+        assert _should_skip_title("Market Correction Looms Amid Rate Fears") is False
+        assert _should_skip_title("Correction: Misstated vote count") is True
+        assert _should_skip_title("Author Correction: Figure 2") is True
+        assert _should_skip_title("Publisher Correction: Table 1") is True
+        assert _should_skip_title("Best Amazon Promo Codes for Spring") is True
+        assert _should_skip_title("Coupon Code: 20% Off Shoes") is True
+        assert _should_skip_title("Friday Sports Trivia Challenge") is True
+
+    def test_normalize_strips_single_quoted_style_comments_and_nbsp_tags(self):
+        html = (
+            "<!-- comment --><p style='color:blue'>Hello</p>"
+            "<b> </b><i>&nbsp;</i><p>&nbsp;</p>"
+            "<figure><figcaption>Orphan caption</figcaption></figure>"
+        )
+        result = _normalize_html(html)
+        assert result == "<p>Hello</p>"
+
+
+# --- Budget Algorithm Phase 1 / Phase 2 / Scarcity Fixes ---
+
+
+class TestReadingTimeBudgetHardening:
+    def _art(self, title: str, minutes: float) -> Article:
+        wc = int(round(minutes * WORDS_PER_MINUTE))
+        return Article(title=title, url=f"https://example.com/{title}", html_content="<p>x</p>", word_count=wc)
+
+    def test_unstatted_prolific_feed_does_not_outrank_statted_moderate_feed(self):
+        """Un-statted feed normalizes to 1.5/day, NOT len/20 (which gave 20/20=1.0 < 1.2)."""
+        statted_moderate = Section(
+            name="StattedMod",
+            articles=[self._art(f"M{i}", 2.0) for i in range(5)],
+            articles_per_day=1.2,
+        )
+        unstatted_prolific = Section(
+            name="UnstattedProlific",
+            articles=[self._art(f"U{i}", 2.0) for i in range(20)],
+            articles_per_day=0.0,
+        )
+        # Budget 6 min: both get 1 article in Phase 1 (4 min), Phase 2 should give the
+        # remaining 2 min slot to StattedMod (1.2 < 1.5) over UnstattedProlific (1.5).
+        result = apply_reading_time_budget([unstatted_prolific, statted_moderate], 6)
+        mod = next(s for s in result if s.name == "StattedMod")
+        unstat = next(s for s in result if s.name == "UnstattedProlific")
+        assert len(mod.articles) == 2
+        assert len(unstat.articles) == 1
+
+    def test_phase1_longform_protection_defers_25min_piece(self):
+        """A single 25-min New Yorker piece does NOT eat a 10-min edition with BBC & NPR."""
+        ny = Section(
+            name="New Yorker",
+            articles=[self._art("NY_Giant", 25.0)],
+            articles_per_day=0.5,
+        )
+        bbc = Section(
+            name="BBC",
+            articles=[self._art(f"BBC_{i}", 2.0) for i in range(5)],
+            articles_per_day=5.0,
+        )
+        npr = Section(
+            name="NPR",
+            articles=[self._art(f"NPR_{i}", 2.0) for i in range(5)],
+            articles_per_day=3.0,
+        )
+        result = apply_reading_time_budget([ny, bbc, npr], 10)
+        names = [s.name for s in result]
+        assert "BBC" in names
+        assert "NPR" in names
+        assert "New Yorker" not in names
+
+    def test_phase1_longform_protection_picks_shorter_article_in_same_section(self):
+        """If New Yorker's 1st article is 25 min but 2nd is 4 min, Phase 1 picks the 4-min one."""
+        ny = Section(
+            name="New Yorker",
+            articles=[self._art("NY_Giant", 25.0), self._art("NY_Short", 4.0)],
+            articles_per_day=0.5,
+        )
+        bbc = Section(
+            name="BBC",
+            articles=[self._art("BBC_0", 2.0), self._art("BBC_1", 2.0)],
+            articles_per_day=5.0,
+        )
+        result = apply_reading_time_budget([ny, bbc], 10)
+        ny_r = next(s for s in result if s.name == "New Yorker")
+        bbc_r = next(s for s in result if s.name == "BBC")
+        assert [a.title for a in ny_r.articles] == ["NY_Short"]
+        assert len(bbc_r.articles) >= 1
+
+    def test_phase2_smart_scanning_skips_long_article_and_picks_later_short_one(self):
+        """Phase 2 scans past a 15-min article at index 1 to select a 2-min article at index 2."""
+        sec_a = Section(
+            name="A",
+            articles=[self._art("A0", 1.0), self._art("A1_Huge", 15.0), self._art("A2_Fit", 2.0)],
+            articles_per_day=0.5,
+        )
+        sec_b = Section(
+            name="B",
+            articles=[self._art("B0", 1.0), self._art("B1", 2.0)],
+            articles_per_day=2.0,
+        )
+        result = apply_reading_time_budget([sec_a, sec_b], 6)
+        a_r = next(s for s in result if s.name == "A")
+        assert [a.title for a in a_r.articles] == ["A0", "A2_Fit"]

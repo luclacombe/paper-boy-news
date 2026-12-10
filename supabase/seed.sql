@@ -92,11 +92,11 @@ WITH profile AS (
   WHERE auth_id = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
 )
 INSERT INTO public.user_feeds (user_id, name, url, category, position) VALUES
-  ((SELECT id FROM profile), 'BBC News', 'https://feeds.bbci.co.uk/news/rss.xml', 'World', 0),
-  ((SELECT id FROM profile), 'Reuters', 'https://www.reutersagency.com/feed/', 'World', 1),
-  ((SELECT id FROM profile), 'Hacker News', 'https://hnrss.org/frontpage', 'Tech', 2),
-  ((SELECT id FROM profile), 'Ars Technica', 'https://feeds.arstechnica.com/arstechnica/index', 'Tech', 3),
-  ((SELECT id FROM profile), 'The Verge', 'https://www.theverge.com/rss/index.xml', 'Tech', 4);
+  ((SELECT id FROM profile), 'BBC World', 'https://feeds.bbci.co.uk/news/world/rss.xml', 'World News', 0),
+  ((SELECT id FROM profile), 'DW World', 'https://rss.dw.com/rdf/rss-en-world', 'World News', 1),
+  ((SELECT id FROM profile), 'Hacker News', 'https://hnrss.org/frontpage', 'Technology', 2),
+  ((SELECT id FROM profile), 'Ars Technica', 'https://feeds.arstechnica.com/arstechnica/index', 'Technology', 3),
+  ((SELECT id FROM profile), 'The Verge', 'https://www.theverge.com/rss/index.xml', 'Technology', 4);
 
 -- Add sample delivery history for onboarded user
 WITH profile AS (
@@ -112,7 +112,7 @@ INSERT INTO public.delivery_history (
     (SELECT id FROM profile), 'delivered', 1,
     to_char(now() - interval '2 days', 'YYYY-MM-DD'),
     24, 5, '1.2 MB', 1258291, 'local', 'Downloaded successfully',
-    '[{"name":"World","headlines":["Global summit concludes","Markets rally"]},{"name":"Tech","headlines":["New AI model released","Startup raises $50M"]}]'::jsonb
+    '[{"name":"World News","headlines":["Global summit concludes","Markets rally"]},{"name":"Technology","headlines":["New AI model released","Startup raises $50M"]}]'::jsonb
   ),
   (
     (SELECT id FROM profile), 'delivered', 2,

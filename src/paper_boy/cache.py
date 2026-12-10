@@ -34,6 +34,7 @@ class ContentCache:
     def __init__(self) -> None:
         self._feeds: dict[str, list] = {}
         self._articles: dict[tuple[str, bool], str | None] = {}
+        self._article_meta: dict[str, dict] = {}
         self._images: dict[str, bytes | None] = {}
         self.stats = CacheStats()
 
@@ -67,6 +68,14 @@ class ContentCache:
     def set_article(self, url: str, include_images: bool, html: str | None) -> None:
         """Cache extracted article HTML (or None for failed extraction)."""
         self._articles[(url, include_images)] = html
+
+    def get_article_meta(self, url: str) -> dict | None:
+        """Return cached article metadata (title, author, date) or None."""
+        return self._article_meta.get(url)
+
+    def set_article_meta(self, url: str, meta: dict) -> None:
+        """Cache article metadata alongside pre-image HTML."""
+        self._article_meta[url] = dict(meta)
 
     # -- Image layer --
 
