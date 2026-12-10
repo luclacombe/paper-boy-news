@@ -412,6 +412,7 @@ export function SettingsAccordion({
   // Close the currently open section if it becomes locked by a build
   useEffect(() => {
     if (openSection && isSectionLocked(openSection)) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setOpenSection(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
