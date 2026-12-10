@@ -3,7 +3,7 @@
 Three modes:
   1. On-demand: BUILD_RECORD_ID set — build (or deliver) for a single record
   2. Build:     BUILD_MODE=build — build users whose local time is midnight–5 AM
-  3. Deliver:   BUILD_MODE=deliver — deliver pre-built papers at each user's time
+  3. Deliver:   BUILD_MODE=deliver — deliver pre-built papers once due (self-healing)
 
 Six build windows run every 4 hours (03:45, 07:45, 11:45, 15:45, 19:45, 23:45 UTC).
 Each window builds only users where it's currently midnight–5 AM local time.
@@ -50,7 +50,7 @@ from paper_boy.email_template import (
     render_empty_edition_email,
     render_failure_email,
 )
-from paper_boy.feeds import FeedObservation
+from paper_boy.feeds import FeedObservation, get_feed_observations
 from paper_boy.main import EmptyEditionError, build_newspaper
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -61,23 +61,301 @@ EDITION_ROLLOVER_HOUR = 5
 # Average reading speed (words per minute) for reading time estimation
 _READING_WPM = 238
 
+# New health columns added in migration 20261210203100 (stripped on PGRST204 schema drift)
+_FEED_STATS_HEALTH_COLUMNS = (
+    "extractable_per_day",
+    "extraction_rate",
+    "consecutive_zero_days",
+    "health_status",
+    "last_error",
+)
 
 
-def upsert_feed_stats(sb, observations: list[FeedObservation]) -> None:
+def _make_feed_observation(
+    *,
+    feed_url: str,
+    feed_name: str,
+    total_entries: int,
+    fresh_24h: int,
+    fresh_48h: int,
+    attempted: int,
+    extracted: int,
+    avg_word_count: float,
+    median_word_count: float,
+    avg_images: float,
+    failed: bool = False,
+    error: str | None = None,
+) -> FeedObservation:
+    """Construct a FeedObservation compatible with both pre- and post-health schemas."""
+    try:
+        return FeedObservation(
+            feed_url=feed_url,
+            feed_name=feed_name,
+            total_entries=total_entries,
+            fresh_24h=fresh_24h,
+            fresh_48h=fresh_48h,
+            attempted=attempted,
+            extracted=extracted,
+            avg_word_count=avg_word_count,
+            median_word_count=median_word_count,
+            avg_images=avg_images,
+            failed=failed,
+            error=error,
+        )
+    except TypeError:
+        obs = FeedObservation(
+            feed_url=feed_url,
+            feed_name=feed_name,
+            total_entries=total_entries,
+            fresh_24h=fresh_24h,
+            fresh_48h=fresh_48h,
+            attempted=attempted,
+            extracted=extracted,
+            avg_word_count=avg_word_count,
+            median_word_count=median_word_count,
+            avg_images=avg_images,
+        )
+        obs.failed = failed  # type: ignore[attr-defined]
+        obs.error = error  # type: ignore[attr-defined]
+        return obs
+
+
+def compute_feed_health(
+    history: list[dict],
+    articles_per_day: float = 0.0,
+    latest_failed: bool = False,
+    *,
+    previous_estimated_read_min: float = 0.0,
+) -> dict:
+    """Compute rolling volume, read time, extraction rate, and health status.
+
+    Inspects a rolling 30-day list of history entries
+    (``{date, fresh_24h, attempted, extracted, avg_words, median_words, failed?}``)
+    and returns derived metrics without clobbering ``estimated_read_min`` to 0 on
+    quiet/failed days or misclassifying scarce weekly feeds as broken.
+    """
+    ordered = sorted(history, key=lambda h: h.get("date", ""))
+
+    if ordered:
+        rolling_apd = sum((h.get("fresh_24h", 0) or 0) for h in ordered) / len(ordered)
+        extractable_per_day = round(
+            sum((h.get("extracted", 0) or 0) for h in ordered) / len(ordered),
+            2,
+        )
+    else:
+        rolling_apd = float(articles_per_day or 0.0)
+        extractable_per_day = 0.0
+
+    computed_apd = round(rolling_apd, 2)
+    # Use rolling average when positive; otherwise respect historical baseline
+    # passed by caller so a suddenly-empty daily feed isn't mistaken for quiet.
+    baseline_apd = rolling_apd if rolling_apd > 0 else float(articles_per_day or 0.0)
+
+    # 30-day rolling median of word count ONLY across entries with extracted > 0
+    positive_word_samples: list[float] = []
+    for h in ordered:
+        if (h.get("extracted", 0) or 0) > 0:
+            words = h.get("median_words") or h.get("avg_words") or 0
+            if words and words > 0:
+                positive_word_samples.append(float(words))
+
+    if positive_word_samples:
+        sorted_w = sorted(positive_word_samples)
+        mid = len(sorted_w) // 2
+        if len(sorted_w) % 2 == 0:
+            rolling_words = (sorted_w[mid - 1] + sorted_w[mid]) / 2.0
+        else:
+            rolling_words = sorted_w[mid]
+        estimated_read_min = round(rolling_words / float(_READING_WPM), 2)
+    else:
+        estimated_read_min = round(float(previous_estimated_read_min or 0.0), 2)
+
+    daily_read_min = round(extractable_per_day * estimated_read_min, 2)
+
+    # Extraction rate over the last 7 observed days with attempted > 0
+    attempted_days = [h for h in ordered if (h.get("attempted", 0) or 0) > 0][-7:]
+    sum_attempted_7d = sum((h.get("attempted", 0) or 0) for h in attempted_days)
+    sum_extracted_7d = sum((h.get("extracted", 0) or 0) for h in attempted_days)
+    extraction_rate: float | None = (
+        round(sum_extracted_7d / sum_attempted_7d, 3) if sum_attempted_7d > 0 else None
+    )
+
+    # Trailing consecutive zero-extraction days (excluding normal quiet scarce feeds)
+    consecutive_zero_days = 0
+    for idx, h in enumerate(reversed(ordered)):
+        extracted = h.get("extracted", 0) or 0
+        attempted = h.get("attempted", 0) or 0
+        fresh_24h = h.get("fresh_24h", 0) or 0
+        is_failed = bool(h.get("failed", False)) or (idx == 0 and latest_failed)
+        if extracted == 0 and (
+            attempted > 0
+            or is_failed
+            or (fresh_24h == 0 and baseline_apd >= 1.0)
+        ):
+            consecutive_zero_days += 1
+        else:
+            break
+
+    def _day_hard_failed(entry: dict, is_latest: bool = False) -> bool:
+        att = entry.get("attempted", 0) or 0
+        ext = entry.get("extracted", 0) or 0
+        failed = bool(entry.get("failed", False)) or (is_latest and latest_failed)
+        return failed or (att >= 3 and ext == 0)
+
+    if not ordered:
+        health_status = "broken" if latest_failed else "unknown"
+    else:
+        latest = ordered[-1]
+        latest_is_failed = bool(latest.get("failed", False)) or latest_failed
+        last_two_hard_failed = (
+            len(ordered) >= 2
+            and _day_hard_failed(ordered[-1], is_latest=True)
+            and _day_hard_failed(ordered[-2], is_latest=False)
+        )
+        recent_window = ordered[-7:]
+        has_recent_extracted = any((h.get("extracted", 0) or 0) > 0 for h in recent_window)
+
+        if consecutive_zero_days >= 3 or last_two_hard_failed:
+            health_status = "broken"
+        elif consecutive_zero_days == 2 or (
+            extraction_rate is not None
+            and extraction_rate < 0.30
+            and sum_attempted_7d >= 5
+        ):
+            health_status = "degraded"
+        elif (
+            baseline_apd < 0.5
+            and (latest.get("fresh_24h", 0) or 0) == 0
+            and not latest_is_failed
+        ):
+            health_status = "quiet"
+        elif has_recent_extracted:
+            health_status = "healthy"
+        else:
+            health_status = "unknown"
+
+    return {
+        "articles_per_day": computed_apd,
+        "extractable_per_day": extractable_per_day,
+        "estimated_read_min": estimated_read_min,
+        "daily_read_min": daily_read_min,
+        "extraction_rate": extraction_rate,
+        "consecutive_zero_days": consecutive_zero_days,
+        "health_status": health_status,
+    }
+
+
+def aggregate_feed_observations(
+    batches: list[tuple[bool, list[FeedObservation]]],
+) -> list[FeedObservation]:
+    """Merge feed observations across multiple user builds in one window.
+
+    Each batch is ``(include_images, observations)``. Merging rules per URL:
+      - Keep max ``total_entries``, ``fresh_24h``, ``fresh_48h``, ``attempted``, ``extracted``.
+      - Prefer word counts from the observation with the highest ``extracted`` count.
+      - Prefer ``avg_images`` from builds with ``include_images=True``.
+      - Mark ``failed=True`` only if every observation for the URL failed.
+    """
+    merged: dict[str, dict] = {}
+
+    for include_images, observations in batches:
+        for obs in observations or []:
+            obs_failed = bool(getattr(obs, "failed", False))
+            obs_error = getattr(obs, "error", None)
+            existing = merged.get(obs.feed_url)
+
+            if existing is None:
+                merged[obs.feed_url] = {
+                    "feed_url": obs.feed_url,
+                    "feed_name": obs.feed_name,
+                    "total_entries": obs.total_entries,
+                    "fresh_24h": obs.fresh_24h,
+                    "fresh_48h": obs.fresh_48h,
+                    "attempted": obs.attempted,
+                    "extracted": obs.extracted,
+                    "best_extracted_for_words": obs.extracted,
+                    "avg_word_count": obs.avg_word_count,
+                    "median_word_count": obs.median_word_count,
+                    "avg_images": obs.avg_images,
+                    "has_images_source": include_images,
+                    "failed": obs_failed,
+                    "error": obs_error if obs_failed else None,
+                }
+                continue
+
+            existing["total_entries"] = max(existing["total_entries"], obs.total_entries)
+            existing["fresh_24h"] = max(existing["fresh_24h"], obs.fresh_24h)
+            existing["fresh_48h"] = max(existing["fresh_48h"], obs.fresh_48h)
+            existing["attempted"] = max(existing["attempted"], obs.attempted)
+            existing["extracted"] = max(existing["extracted"], obs.extracted)
+
+            # Prefer word counts from the richest extraction sample
+            if obs.extracted > existing["best_extracted_for_words"] or (
+                obs.extracted == existing["best_extracted_for_words"]
+                and obs.median_word_count > existing["median_word_count"]
+            ):
+                existing["best_extracted_for_words"] = obs.extracted
+                existing["avg_word_count"] = obs.avg_word_count
+                existing["median_word_count"] = obs.median_word_count
+
+            # Prefer avg_images from builds with include_images=True
+            if include_images and not existing["has_images_source"]:
+                existing["avg_images"] = obs.avg_images
+                existing["has_images_source"] = True
+            elif include_images == existing["has_images_source"]:
+                existing["avg_images"] = max(existing["avg_images"], obs.avg_images)
+
+            # Failed only if all builds for this URL failed
+            existing["failed"] = existing["failed"] and obs_failed
+            if not existing["failed"]:
+                existing["error"] = None
+            elif not existing["error"] and obs_error:
+                existing["error"] = obs_error
+
+    return [
+        _make_feed_observation(
+            feed_url=d["feed_url"],
+            feed_name=d["feed_name"],
+            total_entries=d["total_entries"],
+            fresh_24h=d["fresh_24h"],
+            fresh_48h=d["fresh_48h"],
+            attempted=d["attempted"],
+            extracted=d["extracted"],
+            avg_word_count=d["avg_word_count"],
+            median_word_count=d["median_word_count"],
+            avg_images=d["avg_images"],
+            failed=d["failed"],
+            error=d["error"],
+        )
+        for d in merged.values()
+    ]
+
+
+def upsert_feed_stats(sb, observations: list[FeedObservation]) -> dict[str, dict]:
     """Upsert feed observations into the feed_stats table.
 
-    Maintains a 30-day rolling history and recomputes derived averages.
+    Maintains a 30-day rolling history, increments ``sample_count`` at most
+    once per unique UTC date, computes feed health metrics, and retries
+    without the new health columns on PGRST204 schema drift.
+
+    Returns a URL-keyed dict of computed health summaries.
     """
     if not observations:
-        return
+        return {}
 
-    today = date.today().isoformat()
+    now_utc = datetime.now(ZoneInfo("UTC"))
+    today = now_utc.date().isoformat()
+    cutoff = (now_utc.date() - timedelta(days=30)).isoformat()
+    results: dict[str, dict] = {}
 
     for obs in observations:
-        # Fetch existing record (if any)
+        obs_failed = bool(getattr(obs, "failed", False))
+        obs_error = getattr(obs, "error", None)
+
+        # Fetch existing record (only original columns — safe against drift)
         existing = (
             sb.table("feed_stats")
-            .select("sample_count, history")
+            .select("sample_count, history, estimated_read_min, articles_per_day")
             .eq("url", obs.feed_url)
             .limit(1)
             .execute()
@@ -85,53 +363,76 @@ def upsert_feed_stats(sb, observations: list[FeedObservation]) -> None:
 
         if existing.data:
             row = existing.data[0]
-            sample_count = row["sample_count"] + 1
-            history = row.get("history") or []
+            existing_sample_count = row.get("sample_count") or 0
+            history = list(row.get("history") or [])
+            prev_read_min = float(row.get("estimated_read_min") or 0.0)
+            prev_apd = float(row.get("articles_per_day") or 0.0)
         else:
-            sample_count = 1
+            existing_sample_count = 0
             history = []
+            prev_read_min = 0.0
+            prev_apd = 0.0
 
         # Build today's history entry
         today_entry = {
             "date": today,
             "fresh_24h": obs.fresh_24h,
+            "attempted": obs.attempted,
             "extracted": obs.extracted,
-            "avg_words": obs.avg_word_count,
+            "avg_words": round(obs.avg_word_count, 1),
+            "median_words": round(obs.median_word_count, 1),
+            "failed": obs_failed,
         }
 
-        # Update or append today's entry in history
+        # Update or append today's entry in history; increment sample_count
+        # ONLY once per unique UTC date.
         updated = False
         for i, h in enumerate(history):
             if h.get("date") == today:
-                history[i] = today_entry
+                prev_ext = h.get("extracted", 0) or 0
+                prev_words_avg = h.get("avg_words", 0) or 0
+                prev_words_med = h.get("median_words", 0) or 0
+                merged_ext = max(prev_ext, obs.extracted)
+                if obs.extracted > 0 and obs.extracted >= prev_ext:
+                    merged_avg_w = round(obs.avg_word_count, 1)
+                    merged_med_w = round(obs.median_word_count, 1)
+                else:
+                    merged_avg_w = prev_words_avg
+                    merged_med_w = prev_words_med
+                history[i] = {
+                    "date": today,
+                    "fresh_24h": max(h.get("fresh_24h", 0) or 0, obs.fresh_24h),
+                    "attempted": max(h.get("attempted", 0) or 0, obs.attempted),
+                    "extracted": merged_ext,
+                    "avg_words": merged_avg_w,
+                    "median_words": merged_med_w,
+                    "failed": bool(h.get("failed", False)) and obs_failed,
+                }
                 updated = True
                 break
+
         if not updated:
             history.append(today_entry)
+            sample_count = existing_sample_count + 1
+        else:
+            sample_count = max(existing_sample_count, 1)
 
         # Prune entries older than 30 days
-        cutoff = (date.today() - timedelta(days=30)).isoformat()
         history = [h for h in history if h.get("date", "") >= cutoff]
 
-        # Compute rolling averages from history
-        if history:
-            fresh_values = [h.get("fresh_24h", 0) for h in history]
-            articles_per_day = sum(fresh_values) / len(fresh_values)
-        else:
-            articles_per_day = float(obs.fresh_24h)
-
-        # Per-article estimated reading time
-        estimated_read_min = (
-            obs.median_word_count / _READING_WPM if obs.median_word_count > 0 else 0.0
+        health = compute_feed_health(
+            history,
+            articles_per_day=prev_apd,
+            latest_failed=obs_failed,
+            previous_estimated_read_min=prev_read_min,
         )
 
-        # Daily reading time contribution
-        daily_read_min = articles_per_day * estimated_read_min
+        last_error = str(obs_error)[:500] if (obs_failed and obs_error) else None
 
         row_data = {
             "url": obs.feed_url,
             "name": obs.feed_name,
-            "observed_at": datetime.now(ZoneInfo("UTC")).isoformat(),
+            "observed_at": now_utc.isoformat(),
             "sample_count": sample_count,
             "total_entries": obs.total_entries,
             "fresh_24h": obs.fresh_24h,
@@ -141,15 +442,48 @@ def upsert_feed_stats(sb, observations: list[FeedObservation]) -> None:
             "avg_word_count": obs.avg_word_count,
             "median_word_count": obs.median_word_count,
             "avg_images": obs.avg_images,
-            "articles_per_day": round(articles_per_day, 2),
-            "estimated_read_min": round(estimated_read_min, 2),
-            "daily_read_min": round(daily_read_min, 2),
+            "articles_per_day": health["articles_per_day"],
+            "extractable_per_day": health["extractable_per_day"],
+            "estimated_read_min": health["estimated_read_min"],
+            "daily_read_min": health["daily_read_min"],
+            "extraction_rate": health["extraction_rate"],
+            "consecutive_zero_days": health["consecutive_zero_days"],
+            "health_status": health["health_status"],
+            "last_error": last_error,
             "history": history,
         }
 
-        sb.table("feed_stats").upsert(row_data, on_conflict="url").execute()
+        try:
+            sb.table("feed_stats").upsert(row_data, on_conflict="url").execute()
+        except Exception as e:
+            msg = str(e)
+            if "PGRST204" in msg or "schema cache" in msg:
+                logger.warning(
+                    "Schema-drift on feed_stats upsert for %s: %s. "
+                    "Retrying without health columns.",
+                    obs.feed_url, msg,
+                )
+                cleaned = {
+                    k: v for k, v in row_data.items()
+                    if k not in _FEED_STATS_HEALTH_COLUMNS
+                }
+                sb.table("feed_stats").upsert(cleaned, on_conflict="url").execute()
+            else:
+                raise
+
+        results[obs.feed_url] = {
+            **health,
+            "feed_url": obs.feed_url,
+            "feed_name": obs.feed_name,
+            "fresh_24h": obs.fresh_24h,
+            "attempted": obs.attempted,
+            "extracted": obs.extracted,
+            "failed": obs_failed,
+            "last_error": last_error,
+        }
 
     logger.info("Upserted feed stats for %d feeds", len(observations))
+    return results
 
 
 def get_supabase():
@@ -162,21 +496,86 @@ def get_supabase():
 def fetch_feed_stats_map(sb) -> dict[str, dict]:
     """Batch-query all feed_stats rows into a URL-keyed dict.
 
-    Returns {url: {"articles_per_day": float, "estimated_read_min": float}}.
-    One query per build window, shared across all users.
+    Returns {url: {"articles_per_day": float, "estimated_read_min": float}},
+    preferring ``extractable_per_day`` over raw ``articles_per_day`` when > 0
+    for scarcity & freshness calculations. Falls back cleanly on schema drift.
     """
     try:
-        resp = sb.table("feed_stats").select("url, articles_per_day, estimated_read_min").execute()
-        return {
-            row["url"]: {
-                "articles_per_day": row.get("articles_per_day", 0.0) or 0.0,
-                "estimated_read_min": row.get("estimated_read_min", 0.0) or 0.0,
-            }
-            for row in (resp.data or [])
-        }
+        try:
+            resp = (
+                sb.table("feed_stats")
+                .select("url, articles_per_day, extractable_per_day, estimated_read_min")
+                .execute()
+            )
+        except Exception as e:
+            msg = str(e)
+            if "PGRST204" in msg or "schema cache" in msg or "extractable_per_day" in msg:
+                logger.warning(
+                    "Schema-drift on fetch_feed_stats_map (%s); falling back without extractable_per_day",
+                    msg,
+                )
+                resp = (
+                    sb.table("feed_stats")
+                    .select("url, articles_per_day, estimated_read_min")
+                    .execute()
+                )
+            else:
+                raise
+
+        stats_map: dict[str, dict] = {}
+        data = getattr(resp, "data", None)
+        if isinstance(data, list):
+            for row in data:
+                if not isinstance(row, dict) or "url" not in row:
+                    continue
+                raw_apd = float(row.get("articles_per_day") or 0.0)
+                ext_apd = float(row.get("extractable_per_day") or 0.0)
+                effective_apd = ext_apd if ext_apd > 0 else raw_apd
+                stats_map[row["url"]] = {
+                    "articles_per_day": effective_apd,
+                    "estimated_read_min": float(row.get("estimated_read_min") or 0.0),
+                }
+        return stats_map
     except Exception as e:
         logger.warning("Failed to fetch feed_stats (non-critical): %s", e)
         return {}
+
+
+def _fetch_recent_article_urls(sb, user_id: str, days: int = 14) -> set[str]:
+    """Fetch article URLs already built/delivered to this user in the past `days` days.
+
+    Used for cross-day deduplication so scarce feeds don't repeat articles across
+    editions. Gracefully returns an empty set on schema drift or query error.
+    """
+    cutoff = (datetime.now(ZoneInfo("UTC")) - timedelta(days=days)).isoformat()
+    try:
+        resp = (
+            sb.table("delivery_history")
+            .select("article_urls")
+            .eq("user_id", user_id)
+            .in_("status", ["built", "delivered"])
+            .gte("created_at", cutoff)
+            .execute()
+        )
+    except Exception as e:
+        logger.warning(
+            "Failed to fetch recent article_urls for user %s (non-critical): %s",
+            user_id, e,
+        )
+        return set()
+
+    urls: set[str] = set()
+    data = getattr(resp, "data", None)
+    if isinstance(data, list):
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            row_urls = row.get("article_urls")
+            if isinstance(row_urls, list):
+                for u in row_urls:
+                    if isinstance(u, str) and u:
+                        urls.add(u)
+    return urls
 
 
 def get_edition_date(timezone: str) -> str:
@@ -274,6 +673,34 @@ def _format_file_size(size_bytes: int) -> str:
 def _epub_filename(title: str, edition_date_str: str) -> str:
     """Generate a title-based EPUB filename like 'My-Paper-2026-03-09.epub'."""
     return f"{title.replace(' ', '-')}-{edition_date_str}.epub"
+
+
+def _get_result_article_count(result) -> int:
+    """Return article count from BuildResult (supports both total_articles and article_count)."""
+    val = getattr(result, "total_articles", None)
+    if isinstance(val, int):
+        return val
+    val = getattr(result, "article_count", None)
+    if isinstance(val, int):
+        return val
+    return sum(
+        len(getattr(s, "articles", []) or [])
+        for s in (getattr(result, "sections", None) or [])
+    )
+
+
+def _get_result_article_urls(result) -> list[str]:
+    """Extract delivered article URLs from BuildResult or sections."""
+    urls = getattr(result, "article_urls", None)
+    if isinstance(urls, list):
+        return [u for u in urls if isinstance(u, str) and u]
+    extracted: list[str] = []
+    for s in getattr(result, "sections", None) or []:
+        for a in getattr(s, "articles", None) or []:
+            url = getattr(a, "url", None)
+            if isinstance(url, str) and url:
+                extracted.append(url)
+    return extracted
 
 
 def _generate_delivery_message(config: Config) -> str:
@@ -397,7 +824,7 @@ def _send_failure_notifications(
                 "subject": f"{title} | delivery issue",
                 "html": html,
             })
-            logger.info("Sent failure notification to %s", account_email)
+            logger.info("Sent failure notification for record %s", record_id)
 
         # Send admin alert
         admin_email = os.environ.get("ADMIN_ALERT_EMAIL")
@@ -415,7 +842,7 @@ def _send_failure_notifications(
                 "subject": f"[Paper Boy] Failure | {edition_date_str}",
                 "html": admin_html,
             })
-            logger.info("Sent admin alert to %s", admin_email)
+            logger.info("Sent admin alert for record %s", record_id)
 
     except Exception as e:
         logger.warning("Failed to send failure notifications: %s", e)
@@ -478,18 +905,45 @@ def _send_empty_edition_email(
             "subject": f"{title} | sources were quiet today",
             "html": html,
         })
-        logger.info("Sent empty-edition notification to %s", account_email)
+        logger.info("Sent empty-edition notification for user %s", prof.get("id", "unknown"))
     except Exception as e:
         logger.warning("Failed to send empty-edition email: %s", e)
 
 
-def _build_for_user(sb, prof: dict, feed_list: list[dict], record_id: str,
-                    edition_date: date, cache: ContentCache | None = None,
-                    record_delivery_method: str | None = None,
-                    feed_stats_map: dict[str, dict] | None = None) -> None:
+def _record_observations(
+    sb,
+    observations: list[FeedObservation],
+    *,
+    include_images: bool,
+    collect_observations: list[tuple[bool, list[FeedObservation]]] | None,
+) -> None:
+    """Either append observations to the build-window batch or upsert directly."""
+    if not observations:
+        return
+    if collect_observations is not None:
+        collect_observations.append((include_images, observations))
+        return
+    try:
+        upsert_feed_stats(sb, observations)
+    except Exception as e:
+        logger.warning("Feed stats upsert failed (non-critical): %s", e)
+
+
+def _build_for_user(
+    sb,
+    prof: dict,
+    feed_list: list[dict],
+    record_id: str,
+    edition_date: date,
+    cache: ContentCache | None = None,
+    record_delivery_method: str | None = None,
+    feed_stats_map: dict[str, dict] | None = None,
+    *,
+    collect_observations: list[tuple[bool, list[FeedObservation]]] | None = None,
+) -> None:
     """Build EPUB for a user and update the delivery_history record.
 
-    Sets status to "built" (for auto-delivery users) or "delivered" (for local/download).
+    Sets status to "built" (for auto-delivery users) or "delivered" (for local/koreader).
     On-demand callers should use build_and_deliver_for_record() instead.
 
     Uses record_delivery_method (from when the build was requested) instead of the
@@ -498,20 +952,34 @@ def _build_for_user(sb, prof: dict, feed_list: list[dict], record_id: str,
     edition_date_str = edition_date.isoformat()
     delivery_method = record_delivery_method or prof.get("delivery_method", "local")
     is_local = delivery_method in ("local", "koreader")
+    include_images = bool(prof.get("include_images", True))
 
     try:
-        config = build_config_from_profile(prof, feed_list, feed_stats_map=feed_stats_map)
+        prof_snapshot = dict(prof)
+        prof_snapshot["delivery_method"] = delivery_method
+        config = build_config_from_profile(
+            prof_snapshot, feed_list, feed_stats_map=feed_stats_map
+        )
+        exclude_urls = _fetch_recent_article_urls(sb, prof["id"], days=14)
 
         with tempfile.TemporaryDirectory(prefix="paperboy_") as tmp_dir:
             filename = _epub_filename(prof["title"], edition_date_str)
             output_path = os.path.join(tmp_dir, filename)
 
-            result = build_newspaper(config, output_path=output_path, issue_date=edition_date, cache=cache)
+            result = build_newspaper(
+                config,
+                output_path=output_path,
+                issue_date=edition_date,
+                cache=cache,
+                exclude_urls=exclude_urls or None,
+            )
 
             # Read EPUB for size + storage upload
             epub_bytes = Path(result.epub_path).read_bytes()
             file_size_bytes = len(epub_bytes)
             file_size = _format_file_size(file_size_bytes)
+            article_count = _get_result_article_count(result)
+            article_urls = _get_result_article_urls(result)
 
             # Extract sections summary
             sections = [
@@ -532,43 +1000,48 @@ def _build_for_user(sb, prof: dict, feed_list: list[dict], record_id: str,
             except Exception as e:
                 logger.warning("Storage upload failed (non-critical): %s", e)
 
-            # Local/download users go straight to "delivered" — no delivery step
+            # Local/koreader users go straight to "delivered" — no delivery step
             # Auto-delivery users get "built" — delivery happens in run_deliver()
             if is_local:
                 final_status = "delivered"
-                delivery_message = "Available for download"
+                delivery_message = _generate_delivery_message(config)
             else:
                 final_status = "built"
                 delivery_message = None
 
             update_data: dict = {
                 "status": final_status,
-                "article_count": result.total_articles,
+                "article_count": article_count,
                 "source_count": len(feed_list),
                 "file_size": file_size,
                 "file_size_bytes": file_size_bytes,
                 "epub_storage_path": epub_storage_path,
                 "sections": sections,
+                "article_urls": article_urls,
             }
             if delivery_message:
                 update_data["delivery_message"] = delivery_message
 
-            sb.table("delivery_history").update(update_data).eq("id", record_id).execute()
+            _safe_update_delivery_history(
+                sb, record_id, update_data,
+                on_drift_remove=("resend_message_id", "article_urls"),
+            )
 
             logger.info(
                 "Built edition %s for user %s: %d articles, %s [%s]",
                 edition_date_str,
                 prof["id"],
-                result.total_articles,
+                article_count,
                 file_size,
                 final_status,
             )
 
-            # Upsert feed stats from build observations
-            try:
-                upsert_feed_stats(sb, result.feed_observations)
-            except Exception as e:
-                logger.warning("Feed stats upsert failed (non-critical): %s", e)
+            _record_observations(
+                sb,
+                result.feed_observations,
+                include_images=include_images,
+                collect_observations=collect_observations,
+            )
 
     except EmptyEditionError as e:
         logger.info(
@@ -586,6 +1059,14 @@ def _build_for_user(sb, prof: dict, feed_list: list[dict], record_id: str,
             edition_date_str=edition_date_str,
             feed_names=e.feed_names or [f.get("name", "") for f in feed_list],
             delivery_method=delivery_method,
+        )
+        # Still record feed observations on empty editions so broken/quiet
+        # sources are tracked accurately in feed_stats.
+        _record_observations(
+            sb,
+            get_feed_observations(),
+            include_images=include_images,
+            collect_observations=collect_observations,
         )
     except Exception as e:
         logger.exception("Build failed for record %s", record_id)
@@ -634,13 +1115,14 @@ def _deliver_record(sb, rec: dict, prof: dict) -> None:
     # was sent in a previous run. Don't send a second one.
     if rec.get("resend_message_id"):
         logger.info(
-            "Record %s already has resend_message_id %s — marking delivered without resending",
-            record_id, rec["resend_message_id"],
+            "Record %s already has resend_message_id — marking delivered without resending",
+            record_id,
         )
-        _safe_update_delivery_history(sb, record_id, {
-            "status": "delivered",
-            "delivery_message": "Already delivered",
-        })
+        _safe_update_delivery_history(
+            sb, record_id,
+            {"status": "delivered", "delivery_message": "Already delivered"},
+            on_drift_remove=("resend_message_id", "article_urls"),
+        )
         return
 
     if not epub_storage_path:
@@ -732,10 +1214,10 @@ def _deliver_record(sb, rec: dict, prof: dict) -> None:
 
     _safe_update_delivery_history(
         sb, record_id, update_payload,
-        on_drift_remove=("resend_message_id",),
+        on_drift_remove=("resend_message_id", "article_urls"),
     )
 
-    logger.info("Delivered record %s: %s", record_id, delivery_message)
+    logger.info("Delivered record %s via %s", record_id, config.delivery.method)
 
 
 def build_and_deliver_for_record(
@@ -797,8 +1279,9 @@ def build_and_deliver_for_record(
     edition_date_str = rec["edition_date"]
     edition_date = date.fromisoformat(edition_date_str)
 
-    # Fetch feed stats for frequency-aware freshness and budget
+    # Fetch feed stats for frequency-aware freshness and budget + recent URLs for dedup
     feed_stats_map = fetch_feed_stats_map(sb)
+    exclude_urls = _fetch_recent_article_urls(sb, user_id, days=14)
 
     try:
         # Override delivery method with the snapshot from the record
@@ -810,12 +1293,20 @@ def build_and_deliver_for_record(
             filename = _epub_filename(prof["title"], edition_date_str)
             output_path = os.path.join(tmp_dir, filename)
 
-            result = build_newspaper(config, output_path=output_path, issue_date=edition_date, cache=cache)
+            result = build_newspaper(
+                config,
+                output_path=output_path,
+                issue_date=edition_date,
+                cache=cache,
+                exclude_urls=exclude_urls or None,
+            )
 
             # Read EPUB for size + storage upload
             epub_bytes = Path(result.epub_path).read_bytes()
             file_size_bytes = len(epub_bytes)
             file_size = _format_file_size(file_size_bytes)
+            article_count = _get_result_article_count(result)
+            article_urls = _get_result_article_urls(result)
 
             # Extract sections
             sections = [
@@ -836,8 +1327,8 @@ def build_and_deliver_for_record(
             except Exception as e:
                 logger.warning("Storage upload failed (non-critical): %s", e)
 
-            # Deliver if not local — use the record's delivery method, not live profile
-            delivery_message = "Available for download"
+            # Deliver if not local/koreader — use the record's delivery method, not live profile
+            delivery_message = _generate_delivery_message(config)
             token_data = get_token_data(prof)
             message_id: str | None = None
 
@@ -845,7 +1336,7 @@ def build_and_deliver_for_record(
                 try:
                     message_id = deliver(
                         result.epub_path, config, token_data=token_data,
-                        article_count=result.total_articles,
+                        article_count=article_count,
                         source_count=len(feed_list),
                         idempotency_key=record_id,
                     )
@@ -871,12 +1362,13 @@ def build_and_deliver_for_record(
 
             update_data: dict = {
                 "status": final_status,
-                "article_count": result.total_articles,
+                "article_count": article_count,
                 "source_count": len(feed_list),
                 "file_size": file_size,
                 "file_size_bytes": file_size_bytes,
                 "epub_storage_path": epub_storage_path,
                 "sections": sections,
+                "article_urls": article_urls,
             }
             if delivery_failed:
                 update_data["error_message"] = delivery_message[:500]
@@ -886,11 +1378,11 @@ def build_and_deliver_for_record(
                     update_data["resend_message_id"] = message_id
 
             # Use the safe helper so a missing-column failure on a
-            # SUCCESSFUL delivery won't be caught by the outer except (line
-            # ~895) and re-flipped to "failed" with a phantom failure email.
+            # SUCCESSFUL delivery won't be caught by the outer except
+            # and re-flipped to "failed" with a phantom failure email.
             _safe_update_delivery_history(
                 sb, record_id, update_data,
-                on_drift_remove=("resend_message_id",),
+                on_drift_remove=("resend_message_id", "article_urls"),
             )
 
             if delivery_failed:
@@ -906,7 +1398,7 @@ def build_and_deliver_for_record(
             logger.info(
                 "Built and delivered edition %s: %d articles, %s",
                 edition_date_str,
-                result.total_articles,
+                article_count,
                 file_size,
             )
 
@@ -932,6 +1424,10 @@ def build_and_deliver_for_record(
             feed_names=e.feed_names or [f.get("name", "") for f in feed_list],
             delivery_method=record_delivery_method,
         )
+        try:
+            upsert_feed_stats(sb, get_feed_observations())
+        except Exception as stats_err:
+            logger.warning("Feed stats upsert failed on empty edition (non-critical): %s", stats_err)
     except Exception as e:
         logger.exception("Build failed for record %s", record_id)
         sb.table("delivery_history").update({
@@ -957,7 +1453,8 @@ def run_build_all() -> None:
     is in [0, 5). Others are skipped — they'll be caught by the next window.
 
     Uses a shared ContentCache to deduplicate RSS fetches, article extraction,
-    and image downloads across all users in this window.
+    and image downloads across all users in this window. Aggregates feed
+    observations once per window.
     """
     sb = get_supabase()
 
@@ -974,6 +1471,7 @@ def run_build_all() -> None:
 
     cache = ContentCache()
     feed_stats_map = fetch_feed_stats_map(sb)
+    collected_batches: list[tuple[bool, list[FeedObservation]]] = []
     built_count = 0
 
     for prof in users.data:
@@ -1049,8 +1547,17 @@ def run_build_all() -> None:
                 cache=cache,
                 record_delivery_method=prof.get("delivery_method", "local"),
                 feed_stats_map=feed_stats_map,
+                collect_observations=collected_batches,
             )
             built_count += 1
+
+    # Batch-aggregate and upsert feed stats ONCE per window
+    if collected_batches:
+        try:
+            aggregated = aggregate_feed_observations(collected_batches)
+            upsert_feed_stats(sb, aggregated)
+        except Exception as e:
+            logger.warning("Batched feed stats upsert failed (non-critical): %s", e)
 
     cache.log_stats()
     logger.info("Build phase complete: %d papers built", built_count)
@@ -1058,17 +1565,53 @@ def run_build_all() -> None:
 
 # ─── Deliver mode: deliver pre-built papers at each user's time ──────────
 
-def run_deliver() -> None:
-    """Deliver pre-built papers whose delivery window matches now.
+def _is_due_for_delivery(
+    user_now: datetime,
+    edition_date_str: str | None,
+    delivery_time_str: str,
+) -> bool:
+    """Return True if a built record is due (or overdue) for delivery.
 
-    Scans for records with status="built" created within the last 36h,
-    checks if the user's delivery_time is within ±15 min of the current time
-    in their timezone.
+    Self-healing window: delivers once local time reaches ``target - 15 min``
+    on ``edition_date`` (including delayed cron runs later the same day OR
+    late-night catch-up on ``local_date > edition_date``, bounded upstream by
+    the 36h recency cap). Combined with ``resend_message_id`` idempotency,
+    delayed runs self-heal automatically and duplicate dispatches are no-ops.
+    """
+    delivery_hour, delivery_minute = map(int, delivery_time_str.split(":"))
+    if edition_date_str:
+        try:
+            ed_date = date.fromisoformat(edition_date_str)
+            target_dt = datetime(
+                ed_date.year,
+                ed_date.month,
+                ed_date.day,
+                delivery_hour,
+                delivery_minute,
+                tzinfo=user_now.tzinfo,
+            )
+            utc = ZoneInfo("UTC")
+            return user_now.astimezone(utc) >= (
+                target_dt.astimezone(utc) - timedelta(minutes=15)
+            )
+        except ValueError:
+            pass
+
+    target_minutes = delivery_hour * 60 + delivery_minute
+    current_minutes = user_now.hour * 60 + user_now.minute
+    return current_minutes >= target_minutes - 15
+
+
+def run_deliver() -> None:
+    """Deliver pre-built papers once their delivery time has arrived.
+
+    Scans for records with status="built" created within the last 36h and
+    delivers any whose user-local time is >= target_time - 15 min on
+    edition_date (or local_date > edition_date for late-night catch-up).
 
     The 36h recency cap stops "burst delivery" — if the deliver cron has been
-    failing for days and finally fires inside a user's window, we don't drain
-    the entire backlog as a flurry of emails. Anything older is left for the
-    one-time rescue script to handle explicitly.
+    failing for days and finally fires, we don't drain the entire backlog as a
+    flurry of emails. Anything older is left for the one-time rescue script.
     """
     sb = get_supabase()
 
@@ -1108,19 +1651,13 @@ def run_deliver() -> None:
         timezone = prof.get("timezone", "UTC")
         delivery_time_str = prof.get("delivery_time", "06:00")
 
-        # Check if within ±15 min of delivery window
         try:
             tz = ZoneInfo(timezone)
         except (KeyError, Exception):
             tz = ZoneInfo("UTC")
 
         user_now = now_utc.astimezone(tz)
-        delivery_hour, delivery_minute = map(int, delivery_time_str.split(":"))
-        delivery_minutes = delivery_hour * 60 + delivery_minute
-        current_minutes = user_now.hour * 60 + user_now.minute
-
-        diff = abs(current_minutes - delivery_minutes)
-        if diff > 15 and diff < (24 * 60 - 15):
+        if not _is_due_for_delivery(user_now, rec.get("edition_date"), delivery_time_str):
             continue
 
         logger.info("Delivering for user %s (record %s)", user_id, rec["id"])

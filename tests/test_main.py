@@ -162,6 +162,37 @@ class TestBuildNewspaper:
         build_newspaper(local_config, cache=cache)
         mock_fetch.assert_called_once_with(local_config, cache=cache)
 
+    @patch("paper_boy.main.build_epub")
+    @patch("paper_boy.main.fetch_feeds")
+    def test_passes_exclude_urls_when_provided(
+        self, mock_fetch, mock_epub, local_config, make_sections
+    ):
+        """exclude_urls is forwarded to fetch_feeds only when non-None."""
+        mock_fetch.return_value = make_sections()
+        mock_epub.return_value = Path("/tmp/test.epub")
+        excluded = {"https://example.com/old-story"}
+
+        build_newspaper(local_config, exclude_urls=excluded)
+        mock_fetch.assert_called_once_with(
+            local_config, cache=None, exclude_urls=excluded
+        )
+
+    @patch("paper_boy.main.build_epub")
+    @patch("paper_boy.main.fetch_feeds")
+    def test_collects_unique_article_urls(
+        self, mock_fetch, mock_epub, local_config, make_sections
+    ):
+        """BuildResult.article_urls contains unique URLs from extracted sections."""
+        sections = make_sections(num_sections=2, articles_per_section=2)
+        mock_fetch.return_value = sections
+        mock_epub.return_value = Path("/tmp/test.epub")
+
+        result = build_newspaper(local_config)
+        assert result.article_urls == [
+            "https://example.com/article/1",
+            "https://example.com/article/2",
+        ]
+
 
 class TestBuildAndDeliver:
     @patch("paper_boy.main.deliver")

@@ -1702,3 +1702,526 @@ class TestBuildForUserEmptyEdition:
         assert '.neq("status", "failed")' in source, (
             "run_build_all skip-check must include 'empty' in the rebuild guard"
         )
+
+
+# ─── KOReader delivery message ───────────────────────────────────────
+
+
+class TestKOReaderDeliveryMessage:
+    """Verify KOReader builds record wireless sync message instead of download copy."""
+
+    @patch("scripts.build_for_users.build_newspaper")
+    def test_koreader_build_sets_wireless_sync_message(self, mock_build, tmp_path):
+        """KOReader builds must set 'Available via wireless sync', not 'Available for download'."""
+        mock_result = MagicMock()
+        mock_result.epub_path = str(_make_epub(tmp_path))
+        mock_result.total_articles = 4
+        mock_result.sections = []
+        mock_result.article_urls = []
+        mock_result.feed_observations = []
+        mock_build.return_value = mock_result
+
+        sb = MagicMock()
+        sb.table.return_value.select.return_value.eq.return_value.in_.return_value.gte.return_value.execute.return_value = MagicMock(data=[])
+        prof = _make_profile(delivery_method="koreader")
+
+        _build_for_user(
+            sb, prof, _make_feed_list(), "rec-ko", date(2026, 5, 10),
+            record_delivery_method="koreader",
+        )
+
+        dh_update = sb.table("delivery_history").update.call_args[0][0]
+        assert dh_update["status"] == "delivered"
+        assert dh_update["delivery_message"] == "Available via wireless sync"
+
+
+# ─── Self-healing delivery window ────────────────────────────────────
+
+
+class TestSelfHealingDeliveryWindow:
+    """Verify run_deliver() catches up after delayed cron runs (no missed editions)."""
+
+    def test_is_due_for_delivery_window_cases(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from scripts.build_for_users import _is_due_for_delivery
+
+        utc = ZoneInfo("UTC")
+
+        # Too early: 05:30 for 06:00 target on same edition_date
+        assert _is_due_for_delivery(datetime(2026, 5, 10, 5, 30, tzinfo=utc), "2026-05-10", "06:00") is False
+
+        # Exactly 15 min early: 05:45 for 06:00 target -> due
+        assert _is_due_for_delivery(datetime(2026, 5, 10, 5, 45, tzinfo=utc), "2026-05-10", "06:00") is True
+
+        # Delayed cron: 06:45 (45 min late!) for 06:00 target -> self-heals!
+        assert _is_due_for_delivery(datetime(2026, 5, 10, 6, 45, tzinfo=utc), "2026-05-10", "06:00") is True
+
+        # Severely delayed cron: 14:00 same day -> still self-heals!
+        assert _is_due_for_delivery(datetime(2026, 5, 10, 14, 0, tzinfo=utc), "2026-05-10", "06:00") is True
+
+        # Late-night catch-up: 00:10 next day for 23:30 edition -> self-heals!
+        assert _is_due_for_delivery(datetime(2026, 5, 11, 0, 10, tzinfo=utc), "2026-05-10", "23:30") is True
+
+        # Midnight boundary: 23:55 for 00:05 next-day edition (10 min early) -> due
+        assert _is_due_for_delivery(datetime(2026, 5, 10, 23, 55, tzinfo=utc), "2026-05-11", "00:05") is True
+
+        # Future edition date: 23:55 for 06:00 tomorrow -> NOT due
+        assert _is_due_for_delivery(datetime(2026, 5, 10, 23, 55, tzinfo=utc), "2026-05-11", "06:00") is False
+
+    @patch("scripts.build_for_users._deliver_record")
+    @patch("scripts.build_for_users.get_supabase")
+    def test_run_deliver_delivers_delayed_built_record(self, mock_get_sb, mock_deliver_record):
+        """A built record whose target time passed 90 min ago is still delivered."""
+        from datetime import datetime, timedelta, timezone as _tz
+
+        now = datetime.now(_tz.utc)
+        target_90m_ago = now - timedelta(minutes=90)
+        rec = _make_record(
+            id="rec-late",
+            status="built",
+            created_at=(now - timedelta(hours=3)).isoformat(),
+            edition_date=target_90m_ago.date().isoformat(),
+        )
+        prof = _make_profile(
+            timezone="UTC",
+            delivery_time=target_90m_ago.strftime("%H:%M"),
+        )
+
+        sb = MagicMock()
+        mock_get_sb.return_value = sb
+
+        built_chain = MagicMock()
+        built_chain.select.return_value.eq.return_value.gte.return_value.execute.return_value = MagicMock(
+            data=[rec]
+        )
+        prof_chain = MagicMock()
+        prof_chain.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
+            data=prof
+        )
+
+        sb.table.side_effect = lambda name: built_chain if name == "delivery_history" else prof_chain
+
+        run_deliver()
+
+        mock_deliver_record.assert_called_once_with(sb, rec, prof)
+
+
+# ─── Cross-day deduplication & schema-drift fallback ─────────────────
+
+
+class TestCrossDayDeduplication:
+    """Verify _fetch_recent_article_urls() and exclude_urls plumbing."""
+
+    def test_fetch_recent_article_urls_collects_unique_urls(self):
+        from scripts.build_for_users import _fetch_recent_article_urls
+
+        sb = MagicMock()
+        sb.table.return_value.select.return_value.eq.return_value.in_.return_value.gte.return_value.execute.return_value = MagicMock(
+            data=[
+                {"article_urls": ["https://a.com/1", "https://a.com/2"]},
+                {"article_urls": ["https://a.com/2", "https://b.com/3"]},
+                {"article_urls": None},
+            ]
+        )
+
+        urls = _fetch_recent_article_urls(sb, "user-1", days=14)
+        assert urls == {"https://a.com/1", "https://a.com/2", "https://b.com/3"}
+
+    def test_fetch_recent_article_urls_handles_pgrst204_gracefully(self):
+        """Missing article_urls column returns empty set instead of crashing."""
+        from scripts.build_for_users import _fetch_recent_article_urls
+
+        sb = MagicMock()
+        sb.table.return_value.select.return_value.eq.return_value.in_.return_value.gte.return_value.execute.side_effect = Exception(
+            "PGRST204: Could not find the 'article_urls' column in the schema cache"
+        )
+
+        assert _fetch_recent_article_urls(sb, "user-1", days=14) == set()
+
+    @patch("scripts.build_for_users.build_newspaper")
+    def test_build_for_user_passes_exclude_urls_to_build_newspaper(self, mock_build, tmp_path):
+        mock_result = MagicMock()
+        mock_result.epub_path = str(_make_epub(tmp_path))
+        mock_result.total_articles = 3
+        mock_result.sections = []
+        mock_result.article_urls = ["https://example.com/new-1"]
+        mock_result.feed_observations = []
+        mock_build.return_value = mock_result
+
+        sb = MagicMock()
+        sb.table.return_value.select.return_value.eq.return_value.in_.return_value.gte.return_value.execute.return_value = MagicMock(
+            data=[{"article_urls": ["https://example.com/old-1"]}]
+        )
+
+        _build_for_user(
+            sb, _make_profile(delivery_method="local"), _make_feed_list(),
+            "rec-dedup", date(2026, 5, 10), record_delivery_method="local",
+        )
+
+        assert mock_build.call_args.kwargs["exclude_urls"] == {"https://example.com/old-1"}
+        dh_update = sb.table("delivery_history").update.call_args[0][0]
+        assert dh_update["article_urls"] == ["https://example.com/new-1"]
+
+
+# ─── Feed health engine & batched stats ──────────────────────────────
+
+
+class TestFeedHealthEngine:
+    """Verify compute_feed_health(), aggregation, upsert_feed_stats(), and fetch_feed_stats_map()."""
+
+    def test_healthy_daily_feed(self):
+        from scripts.build_for_users import compute_feed_health
+
+        history = [
+            {"date": f"2026-05-0{d}", "fresh_24h": 5, "attempted": 5, "extracted": 4, "median_words": 714}
+            for d in range(1, 6)
+        ]
+        health = compute_feed_health(history, articles_per_day=5.0)
+        assert health["health_status"] == "healthy"
+        assert health["articles_per_day"] == 5.0
+        assert health["extractable_per_day"] == 4.0
+        assert health["estimated_read_min"] == 3.0
+        assert health["daily_read_min"] == 12.0
+        assert health["extraction_rate"] == 0.8
+        assert health["consecutive_zero_days"] == 0
+
+    def test_quiet_weekly_feed_not_marked_broken_and_preserves_read_time(self):
+        """Scarce weekly feeds with quiet days stay 'quiet' and NEVER clobber read time to 0."""
+        from scripts.build_for_users import compute_feed_health
+
+        history = [
+            {"date": "2026-05-01", "fresh_24h": 2, "attempted": 2, "extracted": 2, "median_words": 1904},
+            {"date": "2026-05-02", "fresh_24h": 0, "attempted": 0, "extracted": 0, "median_words": 0},
+            {"date": "2026-05-03", "fresh_24h": 0, "attempted": 0, "extracted": 0, "median_words": 0},
+            {"date": "2026-05-04", "fresh_24h": 0, "attempted": 0, "extracted": 0, "median_words": 0},
+            {"date": "2026-05-05", "fresh_24h": 0, "attempted": 0, "extracted": 0, "median_words": 0},
+            {"date": "2026-05-06", "fresh_24h": 0, "attempted": 0, "extracted": 0, "median_words": 0},
+        ]
+        health = compute_feed_health(history, articles_per_day=0.33)
+        assert health["health_status"] == "quiet"
+        assert health["consecutive_zero_days"] == 0
+        # 1904 / 238 = 8.0 min — NOT clobbered to 0 on quiet days!
+        assert health["estimated_read_min"] == 8.0
+
+    def test_rolling_read_time_preserves_previous_when_all_history_zero(self):
+        from scripts.build_for_users import compute_feed_health
+
+        history = [
+            {"date": "2026-05-01", "fresh_24h": 0, "attempted": 0, "extracted": 0, "median_words": 0},
+        ]
+        health = compute_feed_health(
+            history, articles_per_day=0.2, previous_estimated_read_min=6.5
+        )
+        assert health["estimated_read_min"] == 6.5
+
+    def test_degraded_low_extraction_rate(self):
+        from scripts.build_for_users import compute_feed_health
+
+        history = [
+            {"date": f"2026-05-0{d}", "fresh_24h": 4, "attempted": 4, "extracted": 1, "median_words": 500}
+            for d in range(1, 5)
+        ]
+        health = compute_feed_health(history, articles_per_day=4.0)
+        assert health["extraction_rate"] == 0.25
+        assert health["health_status"] == "degraded"
+
+    def test_broken_three_consecutive_zero_days_on_daily_feed(self):
+        from scripts.build_for_users import compute_feed_health
+
+        history = [
+            {"date": "2026-05-01", "fresh_24h": 5, "attempted": 5, "extracted": 5, "median_words": 714},
+            {"date": "2026-05-02", "fresh_24h": 5, "attempted": 5, "extracted": 5, "median_words": 714},
+            {"date": "2026-05-03", "fresh_24h": 0, "attempted": 0, "extracted": 0, "median_words": 0},
+            {"date": "2026-05-04", "fresh_24h": 0, "attempted": 0, "extracted": 0, "median_words": 0},
+            {"date": "2026-05-05", "fresh_24h": 0, "attempted": 0, "extracted": 0, "median_words": 0},
+        ]
+        health = compute_feed_health(history, articles_per_day=2.0)
+        assert health["consecutive_zero_days"] == 3
+        assert health["health_status"] == "broken"
+        # Read time still preserved from days 1-2!
+        assert health["estimated_read_min"] == 3.0
+
+    def test_broken_two_days_hard_extraction_failure(self):
+        from scripts.build_for_users import compute_feed_health
+
+        history = [
+            {"date": "2026-05-01", "fresh_24h": 4, "attempted": 4, "extracted": 0, "median_words": 0},
+            {"date": "2026-05-02", "fresh_24h": 4, "attempted": 4, "extracted": 0, "median_words": 0},
+        ]
+        health = compute_feed_health(history, articles_per_day=4.0)
+        assert health["health_status"] == "broken"
+
+    def test_broken_two_days_rss_failed(self):
+        from scripts.build_for_users import compute_feed_health
+
+        history = [
+            {"date": "2026-05-01", "fresh_24h": 0, "attempted": 0, "extracted": 0, "failed": True},
+            {"date": "2026-05-02", "fresh_24h": 0, "attempted": 0, "extracted": 0, "failed": True},
+        ]
+        health = compute_feed_health(history, articles_per_day=0.0, latest_failed=True)
+        assert health["health_status"] == "broken"
+
+    def test_aggregate_feed_observations_prefers_images_and_max_counts(self):
+        from scripts.build_for_users import (
+            _make_feed_observation,
+            aggregate_feed_observations,
+        )
+
+        obs_no_img = _make_feed_observation(
+            feed_url="https://example.com/rss",
+            feed_name="Example",
+            total_entries=10,
+            fresh_24h=4,
+            fresh_48h=6,
+            attempted=4,
+            extracted=3,
+            avg_word_count=600.0,
+            median_word_count=550.0,
+            avg_images=0.0,
+            failed=False,
+        )
+        obs_with_img = _make_feed_observation(
+            feed_url="https://example.com/rss",
+            feed_name="Example",
+            total_entries=12,
+            fresh_24h=5,
+            fresh_48h=7,
+            attempted=5,
+            extracted=4,
+            avg_word_count=800.0,
+            median_word_count=750.0,
+            avg_images=2.5,
+            failed=False,
+        )
+        obs_failed = _make_feed_observation(
+            feed_url="https://example.com/rss",
+            feed_name="Example",
+            total_entries=0,
+            fresh_24h=0,
+            fresh_48h=0,
+            attempted=0,
+            extracted=0,
+            avg_word_count=0.0,
+            median_word_count=0.0,
+            avg_images=0.0,
+            failed=True,
+            error="timeout",
+        )
+
+        merged = aggregate_feed_observations([
+            (False, [obs_no_img]),
+            (True, [obs_with_img]),
+            (False, [obs_failed]),
+        ])
+        assert len(merged) == 1
+        m = merged[0]
+        assert m.total_entries == 12
+        assert m.fresh_24h == 5
+        assert m.extracted == 4
+        assert m.avg_images == 2.5
+        assert m.median_word_count == 750.0
+        assert getattr(m, "failed", False) is False
+
+    def test_upsert_feed_stats_increments_sample_count_once_per_utc_day_and_handles_drift(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from scripts.build_for_users import _make_feed_observation, upsert_feed_stats
+
+        today = datetime.now(ZoneInfo("UTC")).date().isoformat()
+        obs = _make_feed_observation(
+            feed_url="https://example.com/rss",
+            feed_name="Example",
+            total_entries=10,
+            fresh_24h=5,
+            fresh_48h=8,
+            attempted=5,
+            extracted=4,
+            avg_word_count=700.0,
+            median_word_count=714.0,
+            avg_images=1.5,
+        )
+
+        sb = MagicMock()
+        # Simulate existing row already observed today (sample_count=10)
+        sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=[{
+                "sample_count": 10,
+                "estimated_read_min": 3.0,
+                "articles_per_day": 5.0,
+                "history": [{"date": today, "fresh_24h": 3, "attempted": 3, "extracted": 2, "avg_words": 500}],
+            }]
+        )
+
+        upsert_payloads = []
+
+        def upsert_side_effect(payload, **kwargs):
+            obj = MagicMock()
+
+            def execute():
+                upsert_payloads.append(dict(payload))
+                if "health_status" in payload:
+                    raise Exception("PGRST204: column 'health_status' not found in schema cache")
+                return MagicMock()
+
+            obj.execute.side_effect = execute
+            return obj
+
+        sb.table.return_value.upsert.side_effect = upsert_side_effect
+
+        results = upsert_feed_stats(sb, [obs])
+
+        assert results["https://example.com/rss"]["health_status"] == "healthy"
+        # First attempt had health columns; second stripped them on PGRST204
+        assert len(upsert_payloads) == 2
+        assert "health_status" in upsert_payloads[0]
+        assert upsert_payloads[0]["sample_count"] == 10  # NOT incremented again today!
+        assert "health_status" not in upsert_payloads[1]
+        assert "extractable_per_day" not in upsert_payloads[1]
+
+    def test_fetch_feed_stats_map_prefers_extractable_and_falls_back_on_drift(self):
+        from scripts.build_for_users import fetch_feed_stats_map
+
+        # Case 1: prefers extractable_per_day when > 0
+        sb = MagicMock()
+        sb.table.return_value.select.return_value.execute.return_value = MagicMock(
+            data=[
+                {"url": "https://a.com/rss", "articles_per_day": 10.0, "extractable_per_day": 2.5, "estimated_read_min": 4.0},
+                {"url": "https://b.com/rss", "articles_per_day": 3.0, "extractable_per_day": 0.0, "estimated_read_min": 2.0},
+            ]
+        )
+        m = fetch_feed_stats_map(sb)
+        assert m["https://a.com/rss"]["articles_per_day"] == 2.5
+        assert m["https://b.com/rss"]["articles_per_day"] == 3.0
+
+        # Case 2: PGRST204 schema drift retries without extractable_per_day
+        sb2 = MagicMock()
+        calls = []
+
+        def select_side_effect(cols):
+            calls.append(cols)
+            obj = MagicMock()
+            if "extractable_per_day" in cols:
+                obj.execute.side_effect = Exception("PGRST204: extractable_per_day not in schema cache")
+            else:
+                obj.execute.return_value = MagicMock(
+                    data=[{"url": "https://c.com/rss", "articles_per_day": 4.0, "estimated_read_min": 3.0}]
+                )
+            return obj
+
+        sb2.table.return_value.select.side_effect = select_side_effect
+        m2 = fetch_feed_stats_map(sb2)
+        assert len(calls) == 2
+        assert m2["https://c.com/rss"]["articles_per_day"] == 4.0
+
+    @patch("scripts.build_for_users.upsert_feed_stats")
+    @patch("scripts.build_for_users.get_feed_observations")
+    @patch("scripts.build_for_users.build_newspaper")
+    @patch("scripts.build_for_users.get_supabase")
+    def test_run_build_all_batches_observations_once_including_empty_editions(
+        self,
+        mock_get_sb,
+        mock_build,
+        mock_get_obs,
+        mock_upsert_stats,
+        tmp_path,
+    ):
+        """run_build_all calls upsert_feed_stats ONCE after all users (including EmptyEditionError)."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from paper_boy.main import EmptyEditionError
+        from scripts.build_for_users import _make_feed_observation, run_build_all
+
+        # Pick a timezone whose current local hour is guaranteed to be in [0, 5)
+        now_utc = datetime.now(ZoneInfo("UTC"))
+        offset_hours = (2 - now_utc.hour) % 24
+        if offset_hours > 12:
+            offset_hours -= 24
+        # POSIX Etc/GMT signs are inverted: Etc/GMT-X is UTC+X
+        if offset_hours == 0:
+            tz_name = "UTC"
+        elif offset_hours > 0:
+            tz_name = f"Etc/GMT-{offset_hours}"
+        else:
+            tz_name = f"Etc/GMT+{abs(offset_hours)}"
+
+        prof1 = _make_profile(id="user-1", auth_id="auth-1", timezone=tz_name, delivery_method="local", include_images=True)
+        prof2 = _make_profile(id="user-2", auth_id="auth-2", timezone=tz_name, delivery_method="local", include_images=False)
+
+        obs1 = _make_feed_observation(
+            feed_url="https://example.com/feed1/rss",
+            feed_name="Feed 1",
+            total_entries=5, fresh_24h=3, fresh_48h=4,
+            attempted=3, extracted=3,
+            avg_word_count=700.0, median_word_count=700.0, avg_images=2.0,
+        )
+        obs2 = _make_feed_observation(
+            feed_url="https://example.com/feed2/rss",
+            feed_name="Feed 2",
+            total_entries=2, fresh_24h=0, fresh_48h=0,
+            attempted=0, extracted=0,
+            avg_word_count=0.0, median_word_count=0.0, avg_images=0.0,
+            failed=True, error="HTTP 503",
+        )
+
+        mock_result = MagicMock()
+        mock_result.epub_path = str(_make_epub(tmp_path))
+        mock_result.total_articles = 3
+        mock_result.sections = []
+        mock_result.article_urls = []
+        mock_result.feed_observations = [obs1]
+
+        # User 1 succeeds, User 2 raises EmptyEditionError
+        mock_build.side_effect = [mock_result, EmptyEditionError(feed_names=["Feed 2"])]
+        mock_get_obs.return_value = [obs2]
+
+        sb = MagicMock()
+        mock_get_sb.return_value = sb
+
+        users_table = MagicMock()
+        users_table.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[prof1, prof2])
+
+        feeds_table = MagicMock()
+        feeds_table.select.return_value.eq.return_value.order.return_value.execute.return_value = MagicMock(
+            data=_make_feed_list(1)
+        )
+
+        dh_table = MagicMock()
+        # No existing edition today
+        dh_table.select.return_value.eq.return_value.eq.return_value.neq.return_value.limit.return_value.execute.return_value = MagicMock(data=[])
+        # Edition count
+        dh_table.select.return_value.eq.return_value.execute.return_value = MagicMock(count=0, data=[])
+        # Recent article_urls
+        dh_table.select.return_value.eq.return_value.in_.return_value.gte.return_value.execute.return_value = MagicMock(data=[])
+        # Insert new records
+        dh_table.insert.return_value.execute.side_effect = [
+            MagicMock(data=[{"id": "rec-u1"}]),
+            MagicMock(data=[{"id": "rec-u2"}]),
+        ]
+
+        fs_table = MagicMock()
+        fs_table.select.return_value.execute.return_value = MagicMock(data=[])
+
+        def table_router(name):
+            if name == "user_profiles":
+                return users_table
+            if name == "user_feeds":
+                return feeds_table
+            if name == "delivery_history":
+                return dh_table
+            if name == "feed_stats":
+                return fs_table
+            return MagicMock()
+
+        sb.table.side_effect = table_router
+
+        run_build_all()
+
+        # Upserted ONCE with BOTH obs1 (success) and obs2 (EmptyEditionError)!
+        mock_upsert_stats.assert_called_once()
+        upserted_obs = mock_upsert_stats.call_args[0][1]
+        upserted_urls = {o.feed_url for o in upserted_obs}
+        assert upserted_urls == {
+            "https://example.com/feed1/rss",
+            "https://example.com/feed2/rss",
+        }

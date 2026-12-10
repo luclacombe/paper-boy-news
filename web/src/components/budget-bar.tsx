@@ -4,20 +4,99 @@ import { Minus, Plus } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { READING_TIME_OPTIONS } from "@/lib/reading-time";
 
-interface BudgetBarProps {
-  /** Raw total daily output from all selected sources (sum of dailyReadMin). */
+export interface BudgetBarProps {
+  /** Effective daily reading minutes from all selected sources. */
   sourceOutputMinutes: number;
   /** User's reading time budget. */
   budgetMinutes: number;
   /** Number of selected sources. */
   sourceCount: number;
-  /** Average per-article reading time across selected sources. */
+  /** Weighted average per-article reading time across selected sources. */
   avgArticleMin: number;
-  /** Total estimated articles per day across selected sources. */
+  /** Total estimated extractable articles per day across selected sources. */
   dailyArticles: number;
   hasStats: boolean;
   /** Callback to change reading time (steps through READING_TIME_OPTIONS). */
   onReadingTimeChange?: (minutes: number) => void;
+}
+
+export interface BudgetBarMetrics {
+  showBar: boolean;
+  canFill: boolean;
+  maxArticles: number;
+  paperMinutes: number;
+  ratio: number;
+  pct: number;
+  barColor: "bg-delivered" | "bg-building" | "bg-edition-red";
+  sourcesWithoutRoom: number;
+  pipeline: { articles: string; picked: string; paper: string } | null;
+  underfilledNudge: string | null;
+}
+
+/** Pure calculation helper for BudgetBar (exported for unit tests). */
+export function computeBudgetBarMetrics({
+  sourceOutputMinutes,
+  budgetMinutes,
+  sourceCount,
+  avgArticleMin,
+  dailyArticles,
+  hasStats,
+}: Omit<BudgetBarProps, "onReadingTimeChange">): BudgetBarMetrics {
+  const showBar = hasStats && sourceCount > 0;
+  const canFill = budgetMinutes > 0 && sourceOutputMinutes >= budgetMinutes;
+  const maxArticles =
+    avgArticleMin > 0 && budgetMinutes > 0
+      ? Math.max(1, Math.floor(budgetMinutes / avgArticleMin))
+      : 0;
+  const paperMinutes = canFill ? budgetMinutes : Math.round(sourceOutputMinutes);
+  const ratio = budgetMinutes > 0 ? sourceOutputMinutes / budgetMinutes : 0;
+  const pct = Math.min(ratio * 100, 100);
+
+  const barColor: BudgetBarMetrics["barColor"] =
+    ratio >= 0.8
+      ? "bg-delivered"
+      : ratio >= 0.5
+        ? "bg-building"
+        : "bg-edition-red";
+
+  const sourcesWithoutRoom =
+    showBar && canFill && maxArticles > 0 && sourceCount > maxArticles
+      ? sourceCount - maxArticles
+      : 0;
+
+  let pipeline: BudgetBarMetrics["pipeline"] = null;
+  if (showBar && dailyArticles > 0) {
+    const articles = `~${dailyArticles} article${dailyArticles !== 1 ? "s" : ""}`;
+    const picked =
+      !canFill || dailyArticles <= maxArticles
+        ? "all selected"
+        : `~${maxArticles} selected`;
+    const paper = canFill
+      ? `${budgetMinutes}m paper`
+      : `${paperMinutes}m of ${budgetMinutes}m`;
+    pipeline = { articles, picked, paper };
+  }
+
+  const underfilledNudge =
+    showBar &&
+    sourceOutputMinutes > 0 &&
+    budgetMinutes > 0 &&
+    sourceOutputMinutes < budgetMinutes * 0.5
+      ? `Your sources average ~${Math.max(1, Math.round(sourceOutputMinutes))}m/day — add a daily source or lower your target.`
+      : null;
+
+  return {
+    showBar,
+    canFill,
+    maxArticles,
+    paperMinutes,
+    ratio,
+    pct,
+    barColor,
+    sourcesWithoutRoom,
+    pipeline,
+    underfilledNudge,
+  };
 }
 
 /**
@@ -26,7 +105,7 @@ interface BudgetBarProps {
  * Shows:
  * 1. Reading time stepper: [-] 20m [+]
  * 2. Fill bar (color-coded)
- * 3. Pipeline: "~25 articles → best 7 picked → 20m paper"
+ * 3. Pipeline: "~25 articles → ~6 selected → 20m paper"
  */
 export function BudgetBar({
   sourceOutputMinutes,
@@ -40,7 +119,8 @@ export function BudgetBar({
   // Stepper logic
   const currentIdx = READING_TIME_OPTIONS.indexOf(budgetMinutes);
   const canDecrease = currentIdx > 0;
-  const canIncrease = currentIdx < READING_TIME_OPTIONS.length - 1;
+  const canIncrease =
+    currentIdx >= 0 && currentIdx < READING_TIME_OPTIONS.length - 1;
 
   function handleDecrease() {
     if (canDecrease && onReadingTimeChange) {
@@ -54,55 +134,21 @@ export function BudgetBar({
     }
   }
 
-  // Bar + pipeline calculations
-  // The build pipeline allows up to 5 min overshoot so the last article
-  // isn't awkwardly cut. maxArticles reflects what will actually be served.
-  const OVERSHOOT_CAP = 5;
-  const canFill = budgetMinutes > 0 && sourceOutputMinutes >= budgetMinutes;
-  const maxArticles =
-    avgArticleMin > 0
-      ? Math.floor((budgetMinutes + OVERSHOOT_CAP) / avgArticleMin)
-      : 0;
-  const paperMinutes = canFill ? budgetMinutes : Math.round(sourceOutputMinutes);
-  const ratio = budgetMinutes > 0 ? sourceOutputMinutes / budgetMinutes : 0;
-  const pct = Math.min(ratio * 100, 100);
-
-  const barColor =
-    ratio >= 0.8
-      ? "bg-delivered"
-      : ratio >= 0.5
-        ? "bg-building"
-        : "bg-edition-red";
-
-  const showBar = hasStats && sourceCount > 0;
-
-  // Warning: sources that won't fit
-  const sourcesWithoutRoom =
-    showBar && canFill && sourceCount > maxArticles
-      ? sourceCount - maxArticles
-      : 0;
-
-  // Pipeline text segments
-  function getPipeline(): { articles: string; picked: string; paper: string } | null {
-    if (!showBar || dailyArticles === 0) return null;
-
-    const articles = `~${dailyArticles} article${dailyArticles !== 1 ? "s" : ""}`;
-
-    let picked: string;
-    if (!canFill || dailyArticles <= maxArticles) {
-      picked = "all picked";
-    } else {
-      picked = `best ${maxArticles} picked`;
-    }
-
-    const paper = canFill
-      ? `${budgetMinutes}m paper`
-      : `${paperMinutes}m of ${budgetMinutes}m`;
-
-    return { articles, picked, paper };
-  }
-
-  const pipeline = getPipeline();
+  const {
+    showBar,
+    pct,
+    barColor,
+    sourcesWithoutRoom,
+    pipeline,
+    underfilledNudge,
+  } = computeBudgetBarMetrics({
+    sourceOutputMinutes,
+    budgetMinutes,
+    sourceCount,
+    avgArticleMin,
+    dailyArticles,
+    hasStats,
+  });
 
   return (
     <div className="space-y-2">
@@ -170,6 +216,11 @@ export function BudgetBar({
           <span className="mx-1 text-rule-gray">→</span>
           <span className="text-ink">{pipeline.paper}</span>
         </p>
+      )}
+
+      {/* Subtle nudge when selected sources cover less than half the target */}
+      {underfilledNudge && (
+        <p className="font-body text-xs text-caption">{underfilledNudge}</p>
       )}
 
       {/* Warning: some sources won't fit */}

@@ -25,7 +25,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          for wf in build-newspaper.yml codeql.yml keepalive.yml; do
+          for wf in build-newspaper.yml catalog-health.yml codeql.yml keepalive.yml; do
             gh api -X PUT "repos/$REPO/actions/workflows/$wf/enable"
             state=$(gh api "repos/$REPO/actions/workflows/$wf" --jq .state)
             echo "$wf: $state"

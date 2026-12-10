@@ -141,6 +141,25 @@ describe("groupByFrequency", () => {
     expect(groups).toHaveLength(1);
     expect(groups[0].label).toBe("Several per day");
   });
+
+  it("uses effectiveArticlesPerDay for bucketing (broken -> No data, extractablePerDay overrides raw)", () => {
+    const healthStats: Record<string, FeedStat> = {
+      "https://bbc.com/feed": {
+        ...makeStat("https://bbc.com/feed", 10, 20),
+        extractablePerDay: 1.5, // Daily, not Several per day
+      },
+      "https://nyt.com/feed": {
+        ...makeStat("https://nyt.com/feed", 8, 16),
+        extractablePerDay: 0,
+        healthStatus: "broken", // Broken -> No data
+      },
+    };
+    const groups = groupByFrequency(categories, healthStats, null);
+    const daily = groups.find((g) => g.label === "Daily");
+    const noData = groups.find((g) => g.label === "No data");
+    expect(daily?.feeds.map((f) => f.name)).toEqual(["BBC"]);
+    expect(noData?.feeds.map((f) => f.name)).toContain("NYT");
+  });
 });
 
 describe("resolveActiveFilter (groupMode toggle safety)", () => {

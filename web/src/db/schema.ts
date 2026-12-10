@@ -98,6 +98,9 @@ export const deliveryHistory = pgTable("delivery_history", {
   // Sections + headlines JSON (for dashboard display)
   sections: jsonb("sections"), // [{ name, headlines: [string] }]
 
+  // Delivered article URLs (for cross-edition deduplication)
+  articleUrls: jsonb("article_urls").notNull().default([]),
+
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
@@ -127,6 +130,13 @@ export const feedStats = pgTable("feed_stats", {
   articlesPerDay: real("articles_per_day").notNull().default(0),
   estimatedReadMin: real("estimated_read_min").notNull().default(0),
   dailyReadMin: real("daily_read_min").notNull().default(0),
+
+  // Health observability
+  extractablePerDay: real("extractable_per_day"),
+  extractionRate: real("extraction_rate"),
+  consecutiveZeroDays: integer("consecutive_zero_days").notNull().default(0),
+  healthStatus: text("health_status").notNull().default("unknown"),
+  lastError: text("last_error"),
 
   // Last 30 daily observations
   history: jsonb("history").notNull().default([]),

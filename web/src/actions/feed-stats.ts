@@ -2,7 +2,7 @@
 
 import { db } from "@/db";
 import { feedStats } from "@/db/schema";
-import type { FeedStat } from "@/types";
+import type { FeedStat, FeedHealthStatus } from "@/types";
 
 /**
  * Fetch all feed stats. Used for catalog display where all stats are needed.
@@ -25,6 +25,11 @@ export async function getAllFeedStats(): Promise<Record<string, FeedStat>> {
       articlesPerDay: feedStats.articlesPerDay,
       estimatedReadMin: feedStats.estimatedReadMin,
       dailyReadMin: feedStats.dailyReadMin,
+      extractablePerDay: feedStats.extractablePerDay,
+      extractionRate: feedStats.extractionRate,
+      consecutiveZeroDays: feedStats.consecutiveZeroDays,
+      healthStatus: feedStats.healthStatus,
+      lastError: feedStats.lastError,
     })
     .from(feedStats);
 
@@ -33,6 +38,7 @@ export async function getAllFeedStats(): Promise<Record<string, FeedStat>> {
     result[row.url] = {
       ...row,
       observedAt: row.observedAt.toISOString(),
+      healthStatus: (row.healthStatus as FeedHealthStatus) ?? "unknown",
     };
   }
   return result;

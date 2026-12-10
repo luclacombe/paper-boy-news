@@ -2,7 +2,12 @@
 
 import { useState, useMemo } from "react";
 import { FeedChip } from "@/components/feed-chip";
-import { getFrequencyBucket, FREQUENCY_BUCKETS } from "@/lib/reading-time";
+import {
+  getFrequencyBucket,
+  FREQUENCY_BUCKETS,
+  effectiveArticlesPerDay,
+  getSourceHealthInfo,
+} from "@/lib/reading-time";
 import { cn } from "@/lib/utils";
 import type { CatalogCategory, CatalogFeed, FeedStat } from "@/types";
 
@@ -65,10 +70,9 @@ export function groupByFrequency(
   for (const cat of categories) {
     for (const feed of cat.feeds) {
       const stat = feedStats[feed.url];
+      const rate = stat ? effectiveArticlesPerDay(stat) : 0;
       const bucket =
-        stat && stat.articlesPerDay > 0
-          ? getFrequencyBucket(stat.articlesPerDay)
-          : "No data";
+        stat && rate > 0 ? getFrequencyBucket(rate) : "No data";
       bucketMap.get(bucket)?.push({ ...feed, category: cat.name });
     }
   }
@@ -104,10 +108,9 @@ export function FeedChipGrid({
       for (const cat of categories) {
         for (const feed of cat.feeds) {
           const stat = feedStats[feed.url];
+          const rate = stat ? effectiveArticlesPerDay(stat) : 0;
           const feedBucket =
-            stat && stat.articlesPerDay > 0
-              ? getFrequencyBucket(stat.articlesPerDay)
-              : "No data";
+            stat && rate > 0 ? getFrequencyBucket(rate) : "No data";
           if (feedBucket === bucket) return true;
         }
       }
@@ -185,6 +188,7 @@ export function FeedChipGrid({
                     description={feed.description}
                     estimatedReadMin={stat ? stat.estimatedReadMin : null}
                     selected={selectedUrls.has(feed.url)}
+                    healthInfo={getSourceHealthInfo(stat)}
                     onChange={() =>
                       onToggleFeed({
                         name: feed.name,

@@ -18,6 +18,7 @@ import {
   avgEstimatedReadMin,
   totalDailyArticles,
   hasAnyStats,
+  getSourceHealthInfo,
 } from "@/lib/reading-time";
 import { BundleReadTime } from "@/components/feed-badges";
 import { BudgetBar } from "@/components/budget-bar";
@@ -274,6 +275,28 @@ export function SourcesSection({
     [effectiveFeeds, catalogUrls]
   );
 
+  // Selected feeds with degraded or broken health status
+  const selectedHealthIssues = useMemo(() => {
+    const issues: {
+      name: string;
+      url: string;
+      status: "broken" | "degraded";
+      label: string;
+    }[] = [];
+    for (const f of effectiveFeeds) {
+      const info = getSourceHealthInfo(feedStats[f.url]);
+      if (info.isIssue && (info.status === "broken" || info.status === "degraded") && info.label) {
+        issues.push({
+          name: f.name,
+          url: f.url,
+          status: info.status,
+          label: info.label,
+        });
+      }
+    }
+    return issues;
+  }, [effectiveFeeds, feedStats]);
+
   // Remove a custom feed (whether server-persisted or pending add)
   function handleRemoveCustomFeed(url: string) {
     const pendingIdx = pendingAdds.findIndex((a) => a.url === url);
@@ -331,6 +354,32 @@ export function SourcesSection({
         hasStats={statsAvailable}
         onReadingTimeChange={onReadingTimeChange}
       />
+
+      {/* Non-intrusive health notice for selected sources having issues */}
+      {selectedHealthIssues.length > 0 && (
+        <div className="border-l-2 border-l-building bg-warm-gray/40 px-3 py-2.5">
+          <p className="font-headline text-xs font-bold text-ink">
+            Some of your sources are having trouble right now
+          </p>
+          <ul className="mt-1 space-y-0.5">
+            {selectedHealthIssues.map((issue) => (
+              <li
+                key={issue.url}
+                className="flex items-center gap-1.5 font-body text-xs text-caption"
+              >
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                    issue.status === "broken" ? "bg-edition-red" : "bg-building"
+                  )}
+                />
+                <span className="font-semibold text-ink">{issue.name}</span>
+                <span>— {issue.label}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Quick add bundles */}
       {bundles.length > 0 && (
@@ -417,6 +466,7 @@ export function SourcesSection({
             </h3>
             <ul className="divide-y divide-rule-gray/40 border border-rule-gray bg-card">
               {customFeeds.map((feed) => {
+                const health = getSourceHealthInfo(feedStats[feed.url]);
                 let domain = feed.url;
                 try {
                   domain = new URL(feed.url).hostname.replace(/^www\./, "");
@@ -430,6 +480,18 @@ export function SourcesSection({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
+                        {health.isIssue && (
+                          <span
+                            title={health.tooltip ?? undefined}
+                            aria-label={health.label ?? undefined}
+                            className={cn(
+                              "h-1.5 w-1.5 shrink-0 rounded-full",
+                              health.status === "broken"
+                                ? "bg-edition-red"
+                                : "bg-building"
+                            )}
+                          />
+                        )}
                         <span className="truncate font-headline text-xs font-bold text-ink">
                           {feed.name}
                         </span>

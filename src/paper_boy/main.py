@@ -42,6 +42,7 @@ class BuildResult:
     sections: List[Section]
     total_articles: int
     feed_observations: List[FeedObservation] = field(default_factory=list)
+    article_urls: List[str] = field(default_factory=list)
 
 
 def build_newspaper(
@@ -49,19 +50,26 @@ def build_newspaper(
     output_path: str | Path | None = None,
     issue_date: date | None = None,
     cache: ContentCache | None = None,
+    *,
+    exclude_urls: set[str] | None = None,
 ) -> BuildResult:
     """Fetch feeds and build the newspaper EPUB.
 
-    Returns a BuildResult with the EPUB path and fetched sections.
+    Returns a BuildResult with the EPUB path, fetched sections, and collected
+    article URLs.
     """
     if issue_date is None:
         issue_date = date.today()
 
     logger.info("Building %s for %s", config.newspaper.title, issue_date)
 
-    # Fetch all feeds
+    # Fetch all feeds (only pass exclude_urls when provided so existing mocks
+    # expecting fetch_feeds(config, cache=...) keep working cleanly)
     logger.info("Fetching %d feed(s)...", len(config.feeds))
-    sections = fetch_feeds(config, cache=cache)
+    if exclude_urls is not None:
+        sections = fetch_feeds(config, cache=cache, exclude_urls=exclude_urls)
+    else:
+        sections = fetch_feeds(config, cache=cache)
 
     total_articles = sum(len(s.articles) for s in sections)
     if total_articles == 0:
@@ -73,6 +81,15 @@ def build_newspaper(
         len(sections),
     )
 
+    # Collect unique article URLs in presentation order for cross-edition dedup
+    article_urls: list[str] = []
+    seen_urls: set[str] = set()
+    for section in sections:
+        for article in section.articles:
+            if article.url and article.url not in seen_urls:
+                seen_urls.add(article.url)
+                article_urls.append(article.url)
+
     # Build EPUB
     epub_path = build_epub(sections, config, issue_date, output_path)
     logger.info("Built EPUB: %s", epub_path)
@@ -82,6 +99,7 @@ def build_newspaper(
         sections=sections,
         total_articles=total_articles,
         feed_observations=get_feed_observations(),
+        article_urls=article_urls,
     )
 
 

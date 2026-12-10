@@ -187,9 +187,8 @@ def deliver_resend(
         response = resend.Emails.send(params)
 
     logger.info(
-        "Sent %s to %s via Resend",
+        "Sent %s via Resend",
         epub_path.name,
-        email_cfg.recipient,
     )
 
     if isinstance(response, dict):
