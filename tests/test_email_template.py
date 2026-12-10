@@ -7,6 +7,7 @@ from paper_boy.email_template import (
     render_empty_edition_email,
     render_failure_email,
     render_admin_alert_email,
+    render_web_delivery_email,
 )
 
 
@@ -24,6 +25,62 @@ class TestRenderDeliveryEmail:
     def test_settings_link_label_matches_url(self):
         html = render_delivery_email("Test", "March 22, 2026", 5, 3)
         assert 'paper-boy-news.com/settings" style="color:#8B2500;text-decoration:underline;">settings</a>' in html
+
+
+class TestRenderWebDeliveryEmail:
+    def test_renders_cta_stats_and_expiry_notice(self):
+        read_url = "https://www.paper-boy-news.com/read/" + "a" * 64
+        html = render_web_delivery_email(
+            "Morning Digest",
+            "December 10, 2026",
+            article_count=8,
+            source_count=4,
+            read_url=read_url,
+            estimated_read_min=18,
+        )
+        assert "Morning Digest" in html
+        assert "December 10, 2026" in html
+        assert "8 articles from 4 sources" in html
+        assert "~18 min read" in html
+        assert f'href="{read_url}"' in html
+        assert "Read Today" in html
+        assert "24 hours after you open it" in html
+        assert "7 days if unopened" in html
+        assert "paper-boy-news.com/dashboard" in html
+        assert "paper-boy-news.com/settings" in html
+
+    def test_caps_headlines_preview_at_six(self):
+        sections = [
+            {"name": "World", "headlines": ["H1", "H2", "H3", "H4"]},
+            {"name": "Tech", "headlines": ["H5", "H6", "H7", "H8"]},
+        ]
+        html = render_web_delivery_email(
+            "Digest",
+            "December 10, 2026",
+            8,
+            2,
+            "https://www.paper-boy-news.com/read/" + "b" * 64,
+            sections=sections,
+        )
+        for h in ("H1", "H2", "H3", "H4", "H5", "H6"):
+            assert h in html
+        assert "H7" not in html
+        assert "H8" not in html
+
+    def test_escapes_html_in_read_url_and_headlines(self):
+        html = render_web_delivery_email(
+            "<script>title</script>",
+            "December 10, 2026",
+            1,
+            1,
+            'https://example.com/read/abc" onclick="alert(1)',
+            sections=[{"name": "<b>Sec</b>", "headlines": ["<img src=x onerror=alert(1)>"]}],
+        )
+        assert "<script>" not in html
+        assert "&lt;script&gt;title&lt;/script&gt;" in html
+        assert "&quot; onclick=&quot;" in html
+        assert "<img src=x" not in html
+        assert "&lt;b&gt;Sec&lt;/b&gt;" in html
 
 
 class TestRenderFailureEmail:

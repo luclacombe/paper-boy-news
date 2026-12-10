@@ -308,3 +308,210 @@
     animation: none;
   }
 }
+
+/* === Private Web Reader themes & prose typography === */
+body.pb-reader-night::before,
+body.pb-reader-night::after,
+body.pb-reader-paper::before,
+body.pb-reader-paper::after {
+  display: none;
+}
+
+.pb-reader-shell[data-theme="newsprint"] {
+  --reader-bg: #f0e8d0;
+  --reader-surface: #e8dfc5;
+  --reader-bar: rgba(240, 232, 208, 0.94);
+  --reader-ink: #1a1008;
+  --reader-muted: #6b5e50;
+  --reader-border: #a09080;
+  --reader-rule-soft: #d4cab0;
+  --reader-accent: #8B2500;
+  --reader-accent-fg: #f0e8d0;
+  --reader-code-bg: rgba(26, 16, 8, 0.06);
+}
+
+.pb-reader-shell[data-theme="paper"] {
+  --reader-bg: #fafaf8;
+  --reader-surface: #f2f1ec;
+  --reader-bar: rgba(250, 250, 248, 0.95);
+  --reader-ink: #1c1917;
+  --reader-muted: #66605a;
+  --reader-border: #cfcac0;
+  --reader-rule-soft: #e6e3dc;
+  --reader-accent: #8B2500;
+  --reader-accent-fg: #fafaf8;
+  --reader-code-bg: rgba(28, 25, 23, 0.05);
+}
+
+.pb-reader-shell[data-theme="night"] {
+  --reader-bg: #161412;
+  --reader-surface: #201d1a;
+  --reader-bar: rgba(22, 20, 18, 0.94);
+  --reader-ink: #e6dfd3;
+  --reader-muted: #a69c8e;
+  --reader-border: #3a342e;
+  --reader-rule-soft: #2c2723;
+  --reader-accent: #d97855;
+  --reader-accent-fg: #161412;
+  --reader-code-bg: rgba(230, 223, 211, 0.08);
+}
+
+.pb-reader-shell {
+  background-color: var(--reader-bg);
+  color: var(--reader-ink);
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.pb-reader-prose {
+  font-family: var(--font-headline), Georgia, "Times New Roman", serif;
+  line-height: 1.78;
+  color: var(--reader-ink);
+  overflow-wrap: break-word;
+}
+
+.pb-reader-prose p {
+  margin: 0 0 1.25em;
+}
+
+.pb-reader-prose h1,
+.pb-reader-prose h2,
+.pb-reader-prose h3,
+.pb-reader-prose h4 {
+  font-family: var(--font-display), Georgia, serif;
+  font-weight: 700;
+  line-height: 1.28;
+  color: var(--reader-ink);
+  margin: 1.75em 0 0.65em;
+}
+
+.pb-reader-prose h2 {
+  font-size: 1.4em;
+}
+
+.pb-reader-prose h3 {
+  font-size: 1.2em;
+}
+
+.pb-reader-prose h4 {
+  font-size: 1.05em;
+}
+
+.pb-reader-prose a {
+  color: var(--reader-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+
+.pb-reader-prose a:hover {
+  opacity: 0.8;
+}
+
+.pb-reader-prose blockquote {
+  margin: 1.5em 0;
+  padding: 0.25em 0 0.25em 1.25em;
+  border-left: 3px solid var(--reader-accent);
+  font-style: italic;
+  color: var(--reader-muted);
+}
+
+.pb-reader-prose blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.pb-reader-prose ul,
+.pb-reader-prose ol {
+  margin: 0 0 1.35em;
+  padding-left: 1.5em;
+}
+
+.pb-reader-prose ul {
+  list-style-type: disc;
+}
+
+.pb-reader-prose ol {
+  list-style-type: decimal;
+}
+
+.pb-reader-prose li {
+  margin: 0.35em 0;
+}
+
+.pb-reader-prose hr {
+  border: 0;
+  border-top: 1px solid var(--reader-border);
+  margin: 2em auto;
+  width: 40%;
+}
+
+.pb-reader-prose figure {
+  margin: 1.75em 0;
+  text-align: center;
+}
+
+.pb-reader-prose img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 1.25em auto;
+  border: 1px solid var(--reader-rule-soft);
+}
+
+.pb-reader-prose figure img {
+  margin: 0 auto;
+}
+
+.pb-reader-prose figcaption {
+  margin-top: 0.6em;
+  font-family: var(--font-body), Georgia, serif;
+  font-size: 0.82em;
+  font-style: italic;
+  line-height: 1.45;
+  color: var(--reader-muted);
+}
+
+.pb-reader-prose pre {
+  margin: 1.4em 0;
+  padding: 0.9em 1.1em;
+  overflow-x: auto;
+  background-color: var(--reader-code-bg);
+  border: 1px solid var(--reader-rule-soft);
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 0.82em;
+  line-height: 1.6;
+}
+
+.pb-reader-prose code {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 0.85em;
+  background-color: var(--reader-code-bg);
+  padding: 0.12em 0.35em;
+}
+
+.pb-reader-prose pre code {
+  background-color: transparent;
+  padding: 0;
+}
+
+.pb-reader-prose table {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  margin: 1.5em 0;
+  border-collapse: collapse;
+  font-size: 0.88em;
+  line-height: 1.5;
+}
+
+.pb-reader-prose th,
+.pb-reader-prose td {
+  border: 1px solid var(--reader-border);
+  padding: 0.5em 0.75em;
+  text-align: left;
+  vertical-align: top;
+}
+
+.pb-reader-prose th {
+  background-color: var(--reader-surface);
+  font-weight: 700;
+}

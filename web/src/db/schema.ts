@@ -106,6 +106,29 @@ export const deliveryHistory = pgTable("delivery_history", {
     .defaultNow(),
 });
 
+// ── Private expiring web editions ──
+
+export const webEditions = pgTable("web_editions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  deliveryId: uuid("delivery_id")
+    .notNull()
+    .unique()
+    .references(() => deliveryHistory.id, { onDelete: "cascade" }),
+  userId: uuid("user_id")
+    .notNull()
+    .references(() => userProfiles.id, { onDelete: "cascade" }),
+  token: text("token").notNull().unique(),
+  storagePrefix: text("storage_prefix"),
+  imagePaths: jsonb("image_paths").notNull().default([]),
+  contentJson: jsonb("content_json"),
+  firstOpenedAt: timestamp("first_opened_at", { withTimezone: true }),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  purgedAt: timestamp("purged_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
 // ── Feed stats (global, not per-user) ──
 
 export const feedStats = pgTable("feed_stats", {

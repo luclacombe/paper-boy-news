@@ -141,6 +141,156 @@ def render_delivery_email(
 {_WRAPPER_END}"""
 
 
+def render_web_delivery_email(
+    title: str,
+    edition_date: str,
+    article_count: int,
+    source_count: int,
+    read_url: str,
+    *,
+    sections: list[dict] | None = None,
+    estimated_read_min: int | None = None,
+    expiry_hours: int = 24,
+    unopened_days: int = 7,
+) -> str:
+    """Render a broadsheet-styled email linking to a private expiring web edition.
+
+    Args:
+        title: Newspaper title (e.g. "Morning Digest").
+        edition_date: Human-readable date (e.g. "December 10, 2026").
+        article_count: Number of articles in the edition.
+        source_count: Number of sources in the edition.
+        read_url: Private capability-token URL for reading this edition.
+        sections: Optional list of ``{"name": str, "headlines": [str, ...]}``
+            used to preview up to 6 top headlines grouped by section.
+        estimated_read_min: Optional estimated reading time in minutes.
+        expiry_hours: Hours the edition stays readable after first open.
+        unopened_days: Days before an unopened link expires.
+    """
+    stats_parts: list[str] = []
+    if article_count > 0:
+        stats_parts.append(
+            f'{article_count} article{"s" if article_count != 1 else ""} from '
+            f'{source_count} source{"s" if source_count != 1 else ""}'
+        )
+    else:
+        stats_parts.append("Fresh off the press")
+
+    if estimated_read_min is not None and estimated_read_min > 0:
+        stats_parts.append(f"~{estimated_read_min} min read")
+
+    stats_badge = " &middot; ".join(stats_parts)
+    safe_read_url = _escape(read_url, quote=True)
+
+    # Preview up to 6 headlines grouped by section
+    headlines_block = ""
+    if sections:
+        preview_groups: list[str] = []
+        shown = 0
+        max_headlines = 6
+        for sec in sections:
+            if shown >= max_headlines:
+                break
+            sec_name = str(sec.get("name") or "").strip()
+            sec_headlines = sec.get("headlines") or []
+            picked: list[str] = []
+            for h in sec_headlines:
+                if shown >= max_headlines:
+                    break
+                headline_text = str(h).strip()
+                if headline_text:
+                    picked.append(headline_text)
+                    shown += 1
+            if not picked:
+                continue
+            items_html = "".join(
+                f'<li style="margin:4px 0;font-size:14px;line-height:1.45;color:{_INK};">'
+                f'<span style="color:{_EDITION_RED};margin-right:6px;">&#9656;</span>'
+                f"{_escape(hl)}</li>"
+                for hl in picked
+            )
+            sec_header = (
+                f'<p style="margin:10px 0 4px;font-size:11px;font-weight:700;'
+                f'letter-spacing:1.2px;text-transform:uppercase;color:{_CAPTION};">'
+                f"{_escape(sec_name)}</p>"
+                if sec_name
+                else ""
+            )
+            preview_groups.append(
+                f"{sec_header}"
+                f'<ul style="margin:0 0 6px;padding:0;list-style:none;">{items_html}</ul>'
+            )
+
+        if preview_groups:
+            headlines_block = f"""\
+  <!-- Headlines preview -->
+  <tr><td style="padding:8px 12px 20px;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid {_RULE_GRAY};border-bottom:1px solid {_RULE_GRAY};padding:12px 8px;">
+      <tr><td style="padding:10px 8px;">
+        <p style="margin:0 0 6px;font-size:10px;letter-spacing:2px;text-transform:uppercase;color:{_CAPTION};text-align:center;">
+          Inside Today&rsquo;s Edition
+        </p>
+        {"".join(preview_groups)}
+      </td></tr>
+    </table>
+  </td></tr>
+"""
+
+    return f"""\
+{_WRAPPER_START}
+  <!-- Content -->
+  <tr><td style="padding:28px 0 8px;text-align:center;">
+    <p style="margin:0;font-size:24px;font-weight:700;color:{_INK};font-family:'Palatino Linotype',Palatino,Georgia,serif;">
+      {_escape(title)}
+    </p>
+    <p style="margin:6px 0 0;font-size:13px;color:{_CAPTION};font-style:italic;">
+      {_escape(edition_date)}
+    </p>
+    <p style="margin:10px 0 0;font-size:12px;letter-spacing:0.5px;color:{_CAPTION};">
+      {stats_badge}
+    </p>
+  </td></tr>
+
+  <!-- Thin rule -->
+  <tr><td style="padding:12px 40px;"><div style="border-top:1px solid {_WARM_GRAY};"></div></td></tr>
+
+  <!-- Primary Read CTA -->
+  <tr><td style="padding:8px 0 20px;text-align:center;">
+    <p style="margin:0 0 18px;font-size:16px;line-height:1.7;color:{_INK};">
+      Good morning. Your private morning edition is ready to read.
+    </p>
+    <table role="presentation" align="center" cellpadding="0" cellspacing="0" style="margin:0 auto;">
+      <tr>
+        <td align="center" style="background-color:{_EDITION_RED};border:1px solid {_INK};">
+          <a href="{safe_read_url}" style="display:inline-block;padding:13px 28px;font-family:'Palatino Linotype',Palatino,Georgia,serif;font-size:15px;font-weight:700;letter-spacing:0.6px;color:{_NEWSPRINT};text-decoration:none;">
+            Read Today&rsquo;s Edition &rarr;
+          </a>
+        </td>
+      </tr>
+    </table>
+  </td></tr>
+
+{headlines_block}
+  <!-- Privacy & expiry notice -->
+  <tr><td style="padding:0 16px 16px;text-align:center;">
+    <p style="margin:0;font-size:12px;color:{_CAPTION};line-height:1.6;">
+      This private link expires {expiry_hours} hours after you open it (or after {unopened_days} days if unopened).
+    </p>
+  </td></tr>
+
+  <!-- Account management links -->
+  <tr><td style="padding:0 0 20px;text-align:center;">
+    <p style="margin:0;font-size:13px;line-height:1.6;color:{_CAPTION};">
+      Manage your subscription from your
+      <a href="https://www.paper-boy-news.com/dashboard" style="color:{_EDITION_RED};text-decoration:underline;">Dashboard</a>
+      or update sources in
+      <a href="https://www.paper-boy-news.com/settings" style="color:{_EDITION_RED};text-decoration:underline;">Settings</a>.
+    </p>
+  </td></tr>
+
+{_WRAPPER_END}"""
+
+
 def render_failure_email(title: str, edition_date: str) -> str:
     """Render a branded email notifying the user their edition could not be delivered.
 

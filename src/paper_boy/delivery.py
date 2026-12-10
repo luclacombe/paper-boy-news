@@ -196,6 +196,99 @@ def deliver_resend(
     return None
 
 
+def deliver_resend_web_link(
+    read_url: str,
+    config: Config,
+    *,
+    edition_date: str | None = None,
+    article_count: int = 0,
+    source_count: int = 0,
+    sections: list[dict] | None = None,
+    estimated_read_min: int | None = None,
+    idempotency_key: str | None = None,
+) -> str | None:
+    """Send a private expiring web edition link via Resend (no attachment).
+
+    Args:
+        read_url: Private capability-token URL pointing to ``/read/{token}``.
+        config: Paper Boy configuration.
+        edition_date: ISO date (``YYYY-MM-DD``) or human-readable edition date.
+        article_count: Number of articles in the edition.
+        source_count: Number of sources in the edition.
+        sections: Optional list of ``{"name": str, "headlines": [str, ...]}``
+            for the email headlines preview.
+        estimated_read_min: Optional estimated reading time in minutes.
+        idempotency_key: Optional stable key forwarded to Resend so retries
+            within Resend's 24h window are deduped server-side.
+
+    Returns:
+        The Resend message id (``response["id"]``) on success, or None when
+        the SDK does not return one.
+    """
+    import re
+    from datetime import date as date_cls
+
+    import resend
+
+    from paper_boy.email_template import render_web_delivery_email
+
+    email_cfg = config.delivery.email
+    if not email_cfg.recipient:
+        raise ValueError(
+            "Email delivery requires a recipient email address. "
+            "Configure this in your delivery settings."
+        )
+
+    if not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email_cfg.recipient):
+        raise ValueError(f"Invalid recipient email address: {email_cfg.recipient}")
+
+    api_key = os.environ.get("RESEND_API_KEY")
+    if not api_key:
+        raise RuntimeError("RESEND_API_KEY environment variable is not set.")
+
+    resend.api_key = api_key
+
+    # Format edition date nicely (accept ISO YYYY-MM-DD or preformatted date)
+    if not edition_date:
+        formatted_date = date_cls.today().strftime("%B %-d, %Y")
+    else:
+        try:
+            formatted_date = datetime.strptime(edition_date, "%Y-%m-%d").strftime(
+                "%B %-d, %Y"
+            )
+        except ValueError:
+            formatted_date = edition_date
+
+    title = config.newspaper.title
+    html = render_web_delivery_email(
+        title=title,
+        edition_date=formatted_date,
+        article_count=article_count,
+        source_count=source_count,
+        read_url=read_url,
+        sections=sections,
+        estimated_read_min=estimated_read_min,
+    )
+
+    params: resend.Emails.SendParams = {
+        "from": "Paper Boy News <delivery@paper-boy-news.com>",
+        "to": [email_cfg.recipient],
+        "subject": f"{title} | {formatted_date}",
+        "html": html,
+    }
+
+    if idempotency_key:
+        response = resend.Emails.send(params, {"idempotency_key": idempotency_key})
+    else:
+        response = resend.Emails.send(params)
+
+    logger.info("Sent web edition link via Resend")
+
+    if isinstance(response, dict):
+        return response.get("id")
+    return None
+
+
 def _get_google_credentials(config: Config, *, token_data: dict | None = None):
     """Get Google credentials from OAuth2 tokens, env var, or file.
 

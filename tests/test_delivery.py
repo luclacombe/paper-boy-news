@@ -15,6 +15,7 @@ from paper_boy.delivery import (
     _get_google_credentials,
     deliver,
     deliver_resend,
+    deliver_resend_web_link,
 )
 
 
@@ -184,6 +185,76 @@ class TestDeliverResend:
         # call profile identical to historical behavior for callers that
         # don't opt in.
         assert len(call_args[0]) == 1
+
+
+class TestDeliverResendWebLink:
+    @pytest.fixture(autouse=True)
+    def _mock_resend(self):
+        self.mock_resend = MagicMock()
+        with patch.dict("sys.modules", {"resend": self.mock_resend}):
+            yield
+
+    def test_sends_web_link_without_attachments(self, make_config, monkeypatch):
+        monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+        config = make_config(
+            method="web",
+            recipient="reader@example.com",
+            title="Morning Paper",
+        )
+        self.mock_resend.Emails.send.return_value = {"id": "msg_web_123"}
+
+        msg_id = deliver_resend_web_link(
+            "https://www.paper-boy-news.com/read/" + "a" * 64,
+            config,
+            edition_date="2026-12-10",
+            article_count=8,
+            source_count=4,
+            sections=[{"name": "World", "headlines": ["Top headline"]}],
+            estimated_read_min=18,
+            idempotency_key="rec-web-1",
+        )
+
+        assert msg_id == "msg_web_123"
+        self.mock_resend.Emails.send.assert_called_once()
+        params, options = self.mock_resend.Emails.send.call_args[0]
+        assert params["to"] == ["reader@example.com"]
+        assert "Morning Paper" in params["subject"]
+        assert "December 10, 2026" in params["subject"]
+        assert "attachments" not in params
+        assert "https://www.paper-boy-news.com/read/" + "a" * 64 in params["html"]
+        assert "Top headline" in params["html"]
+        assert options == {"idempotency_key": "rec-web-1"}
+
+    def test_omits_options_when_no_idempotency_key(self, make_config, monkeypatch):
+        monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+        config = make_config(method="web", recipient="reader@example.com")
+        self.mock_resend.Emails.send.return_value = {"id": "msg_web_456"}
+
+        result = deliver_resend_web_link(
+            "https://www.paper-boy-news.com/read/" + "b" * 64,
+            config,
+        )
+
+        assert result == "msg_web_456"
+        assert len(self.mock_resend.Emails.send.call_args[0]) == 1
+
+    def test_raises_if_no_recipient(self, make_config, monkeypatch):
+        monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+        config = make_config(method="web", recipient="")
+        with pytest.raises(ValueError, match="recipient"):
+            deliver_resend_web_link("https://example.com/read/abc", config)
+
+    def test_raises_if_invalid_recipient(self, make_config, monkeypatch):
+        monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+        config = make_config(method="web", recipient="not-an-email")
+        with pytest.raises(ValueError, match="Invalid recipient"):
+            deliver_resend_web_link("https://example.com/read/abc", config)
+
+    def test_raises_if_no_api_key(self, make_config, monkeypatch):
+        monkeypatch.delenv("RESEND_API_KEY", raising=False)
+        config = make_config(method="web", recipient="reader@example.com")
+        with pytest.raises(RuntimeError, match="RESEND_API_KEY"):
+            deliver_resend_web_link("https://example.com/read/abc", config)
 
 
 class TestDeliverReturnsMessageId:
