@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { GOOGLE_DRIVE_DISABLED } from "@/lib/constants";
+import {
+  GOOGLE_DRIVE_DISABLED,
+  getDefaultDeliveryMethodForDevice,
+  isDeliveryMethodDisabled,
+} from "@/lib/constants";
 import { computeSetupStatus } from "@/lib/setup-status";
 import type { UserConfig } from "@/types";
 
@@ -52,5 +56,13 @@ describe("computeSetupStatus with Google Drive", () => {
     const status = computeSetupStatus(emailConfig, 0, false);
     expect(status.needsDriveAuth).toBe(false);
     expect(status.isFullyConfigured).toBe(true);
+  });
+});
+
+describe("device default delivery methods", () => {
+  it("never auto-selects google_drive for Kobo while GOOGLE_DRIVE_DISABLED is true", () => {
+    const defaultKobo = getDefaultDeliveryMethodForDevice("kobo");
+    expect(defaultKobo).not.toBe("google_drive");
+    expect(isDeliveryMethodDisabled(defaultKobo)).toBe(false);
   });
 });

@@ -49,6 +49,9 @@ export function getDeliveryPastTense(config: UserConfig): string {
       ? `emailed to ${config.recipientEmail}`
       : "emailed to you";
   }
+  if (config.deliveryMethod === "koreader") {
+    return "available via wireless sync";
+  }
   return "ready to download";
 }
 
@@ -63,6 +66,9 @@ export function getNextDeliverySentence(config: UserConfig): string {
   }
   if (config.deliveryMethod === "email") {
     return `Your next edition will be emailed to you tomorrow at ${time}`;
+  }
+  if (config.deliveryMethod === "koreader") {
+    return `Your next edition will be available via wireless sync tomorrow at ${time}`;
   }
   return `Your next edition will be ready for download tomorrow at ${time}`;
 }
@@ -83,6 +89,9 @@ export function getPreBuildSentence(
     if (config.deliveryMethod === "email") {
       return `Your custom paper will be emailed to you at ${delivery}, every morning.`;
     }
+    if (config.deliveryMethod === "koreader") {
+      return `Your custom paper will be available via wireless sync at ${delivery}, every morning.`;
+    }
     return `Your custom paper will be ready for download here at ${delivery}, every morning.`;
   }
 
@@ -92,6 +101,9 @@ export function getPreBuildSentence(
   if (config.deliveryMethod === "email") {
     return `Your paper is being prepared overnight. Yours is scheduled for delivery at ${delivery}.`;
   }
+  if (config.deliveryMethod === "koreader") {
+    return `Your paper is being prepared overnight. Yours will be available via wireless sync at ${delivery}.`;
+  }
   return `Your paper is being prepared overnight. Yours is scheduled for download at ${delivery}.`;
 }
 
@@ -100,6 +112,9 @@ export function getReadySentence(config: UserConfig): string {
   const time = formatTimeAndZone(config.deliveryTime, config.timezone);
   if (config.deliveryMethod === "local") {
     return `Your paper is also scheduled for download at ${time} tomorrow.`;
+  }
+  if (config.deliveryMethod === "koreader") {
+    return `Your paper will also be available via wireless sync at ${time} tomorrow.`;
   }
   return `Your paper is also scheduled for delivery at ${time} tomorrow.`;
 }
@@ -114,6 +129,9 @@ export function getEarlyDeliveryDescription(config: UserConfig): string {
   }
   if (config.deliveryMethod === "email") {
     return "It will be emailed to you";
+  }
+  if (config.deliveryMethod === "koreader") {
+    return "It will be available via wireless sync right away";
   }
   return "It will be ready to download right away";
 }

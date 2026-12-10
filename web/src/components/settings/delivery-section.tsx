@@ -17,7 +17,14 @@ import { Label } from "@/components/ui/label";
 import { LoadingDots } from "@/components/ui/loading-dots";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { cn } from "@/lib/utils";
-import { DEVICES, GOOGLE_DRIVE_DISABLED, defaultDriveFolderForDevice } from "@/lib/constants";
+import {
+  DEVICES,
+  GOOGLE_DRIVE_DISABLED,
+  defaultDriveFolderForDevice,
+  getDeliveryMethodsForDevice,
+  getDefaultDeliveryMethodForDevice,
+  isDeliveryMethodDisabled,
+} from "@/lib/constants";
 import type { Device, DeliveryMethod } from "@/types";
 
 export interface DeliveryValues {
@@ -34,99 +41,6 @@ interface DeliverySectionProps {
   opdsUrl: string;
   onOpdsUrlChange: (url: string) => void;
   userEmail?: string;
-}
-
-function getDeliveryMethodsForDevice(
-  device: Device | null
-): { value: DeliveryMethod; label: string; description: string }[] {
-  switch (device) {
-    case "kobo":
-      return [
-        {
-          value: "google_drive",
-          label: "Google Drive",
-          description: "Auto-sync via Kobo's built-in Google Drive",
-        },
-        {
-          value: "local",
-          label: "Download",
-          description: "Download EPUB and transfer manually",
-        },
-        {
-          value: "koreader",
-          label: "Wireless sync",
-          description:
-            "Auto-download over WiFi via KOReader. Requires one-time setup on your device",
-        },
-      ];
-    case "kindle":
-      return [
-        {
-          value: "email",
-          label: "Send-to-Kindle",
-          description: "Deliver via email to your Kindle",
-        },
-        {
-          value: "local",
-          label: "Download",
-          description: "Download EPUB and transfer via USB",
-        },
-        {
-          value: "koreader",
-          label: "Wireless sync",
-          description:
-            "Auto-download via KOReader. Requires jailbreak and setup",
-        },
-      ];
-    case "remarkable":
-      return [
-        {
-          value: "email",
-          label: "Email",
-          description: "Send EPUB to an email address",
-        },
-        {
-          value: "google_drive",
-          label: "Google Drive",
-          description: "Sync via Google Drive. Access from your reMarkable's app",
-        },
-        {
-          value: "local",
-          label: "Download",
-          description: "Download EPUB and transfer via USB or app",
-        },
-        {
-          value: "koreader",
-          label: "Wireless sync",
-          description:
-            "Auto-download over WiFi via KOReader. Requires one-time setup on your device",
-        },
-      ];
-    default:
-      return [
-        {
-          value: "email",
-          label: "Email",
-          description: "Send EPUB to an email address",
-        },
-        {
-          value: "google_drive",
-          label: "Google Drive",
-          description: "Sync via Google Drive. Access your paper from any device",
-        },
-        {
-          value: "local",
-          label: "Download",
-          description: "Download EPUB and transfer to your device",
-        },
-        {
-          value: "koreader",
-          label: "Wireless sync",
-          description:
-            "Auto-download over WiFi via KOReader. Requires third-party app setup",
-        },
-      ];
-  }
 }
 
 function KoboSetupInstructions() {
@@ -308,10 +222,9 @@ export function DeliverySection({
   }
 
   function handleDeviceChange(d: Device) {
-    const newMethods = getDeliveryMethodsForDevice(d);
     update({
       device: d,
-      deliveryMethod: newMethods[0].value,
+      deliveryMethod: getDefaultDeliveryMethodForDevice(d),
       googleDriveFolder: defaultDriveFolderForDevice(d),
     });
   }
@@ -320,7 +233,6 @@ export function DeliverySection({
   useEffect(() => {
     if (values.deliveryMethod !== "koreader" || opdsUrl || opdsBusy) return;
     let cancelled = false;
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     setOpdsBusy(true);
     enableOpdsSync()
       .then(({ url }) => {
@@ -401,7 +313,7 @@ export function DeliverySection({
           className="space-y-2"
         >
           {methods.map((m) => {
-            const disabled = GOOGLE_DRIVE_DISABLED && m.value === "google_drive";
+            const disabled = isDeliveryMethodDisabled(m.value);
             return (
               <label
                 key={m.value}

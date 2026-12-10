@@ -5,6 +5,8 @@ import {
   getScheduleSummary,
   getPaperSummary,
   getAccountSummary,
+  parseReadingTimeMinutes,
+  formatReadingTimeMinutes,
 } from "@/components/settings-accordion";
 import type { Feed } from "@/types";
 
@@ -130,6 +132,26 @@ describe("getPaperSummary", () => {
     expect(
       getPaperSummary({ title: "", readingTime: 10 })
     ).toBe('"Untitled" · ~10 min');
+  });
+});
+
+describe("reading time parsing and formatting", () => {
+  it("parses '20 min' strings without NaN fallback", () => {
+    expect(parseReadingTimeMinutes("20 min")).toBe(20);
+    expect(parseReadingTimeMinutes("30 min")).toBe(30);
+    expect(parseReadingTimeMinutes("15")).toBe(15);
+  });
+
+  it("falls back to 20 for invalid or empty values", () => {
+    expect(parseReadingTimeMinutes("")).toBe(20);
+    expect(parseReadingTimeMinutes("abc")).toBe(20);
+    expect(parseReadingTimeMinutes("0 min")).toBe(20);
+  });
+
+  it("formats reading time to match userConfigUpdateSchema ('N min')", () => {
+    expect(formatReadingTimeMinutes(20)).toBe("20 min");
+    expect(formatReadingTimeMinutes(45)).toBe("45 min");
+    expect(/^\d+\s+min$/.test(formatReadingTimeMinutes(15))).toBe(true);
   });
 });
 

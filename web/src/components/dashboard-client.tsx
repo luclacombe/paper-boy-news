@@ -32,7 +32,26 @@ import type {
   DeliveryRecord,
   SetupStatus,
   BuildResult,
+  SectionSummary,
 } from "@/types";
+
+// ─── Date helper (exported for testing) ──────────────────────────
+
+/**
+ * Format an ISO "YYYY-MM-DD" edition date without UTC-midnight off-by-one drift
+ * in Americas timezones (parses at local noon).
+ */
+export function formatEditionDate(
+  dateStr: string,
+  options: Intl.DateTimeFormatOptions
+): string {
+  const trimmed = dateStr.trim();
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+    ? new Date(`${trimmed}T12:00:00`)
+    : new Date(trimmed);
+  if (Number.isNaN(date.getTime())) return dateStr;
+  return date.toLocaleDateString("en-US", options);
+}
 
 // ─── State machine ───────────────────────────────────────────────
 
@@ -171,11 +190,11 @@ export function DashboardClient({
     };
   }, [earlyState, router, editionDate]);
 
-  // Detect when server data changes from "building" to "delivered", "built", or "failed"
+  // Detect when server data changes from "building" to a terminal state
+  // ("delivered", "built", "empty", or "failed")
   useEffect(() => {
     if (earlyState !== "fetching") return;
     if (todaysEdition?.status === "delivered" || todaysEdition?.status === "built") {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setEarlyState("done");
       setEarlyResult({
         success: true,
@@ -193,6 +212,10 @@ export function DashboardClient({
           ? "Your paper has been delivered"
           : "Your paper is ready"
       );
+    } else if (todaysEdition?.status === "empty") {
+      setEarlyState("idle");
+      setEarlyResult(null);
+      toast.info("Your sources were quiet today");
     } else if (todaysEdition?.status === "failed") {
       setEarlyState("error");
       setEarlyResult({
@@ -301,6 +324,11 @@ export function DashboardClient({
   const pastTense = getDeliveryPastTense(config);
   const nextSentence = getNextDeliverySentence(config);
   const isDownloadMethod = config.deliveryMethod === "local";
+  const isKoreader = config.deliveryMethod === "koreader";
+  const isPullMethod = isDownloadMethod || isKoreader;
+
+  // Exclude today's edition from the Past editions list so it isn't duplicated
+  const pastHistory = history.filter((r) => r.editionDate !== editionDate);
 
   const state = getDashboardState(
     setupStatus,
@@ -314,7 +342,7 @@ export function DashboardClient({
   // Should we show the schedule nudge? Only for auto-delivery users
   // who fetched 30+ minutes before their scheduled delivery time.
   const showScheduleNudge =
-    fetchedAt !== null && !isDownloadMethod && isBeforeDelivery;
+    fetchedAt !== null && !isPullMethod && isBeforeDelivery;
 
   return (
     <div className="space-y-4">
@@ -340,26 +368,26 @@ export function DashboardClient({
       </Link>
 
       {/* Past editions */}
-      {history.length > 0 && (
+      {pastHistory.length > 0 && (
         <details className="group">
           <summary className="flex cursor-pointer list-none items-center justify-between py-2 [&::-webkit-details-marker]:hidden">
             <span className="font-headline text-sm font-bold text-ink">
               Past editions
             </span>
             <span className="flex items-center gap-1 font-mono text-xs text-caption">
-              {history.length} edition{history.length !== 1 ? "s" : ""}
+              {pastHistory.length} edition{pastHistory.length !== 1 ? "s" : ""}
               <ChevronDown className="h-3 w-3 transition-transform group-open:rotate-180" />
             </span>
           </summary>
           <div className="mt-1">
-            {history.slice(0, 5).map((record) => (
+            {pastHistory.slice(0, 5).map((record) => (
               <div
                 key={record.id}
                 className="flex items-center justify-between border-b border-rule-gray py-2"
               >
                 <div className="flex items-center gap-3">
                   <span className="font-headline text-sm text-ink">
-                    {new Date(record.editionDate).toLocaleDateString("en-US", {
+                    {formatEditionDate(record.editionDate, {
                       weekday: "short",
                       month: "short",
                       day: "numeric",
@@ -408,6 +436,7 @@ export function DashboardClient({
                     <button
                       onClick={() => handleDownload(record)}
                       className="text-caption hover:text-ink"
+                      title="Download EPUB"
                     >
                       <Download className="h-3.5 w-3.5" />
                     </button>
@@ -583,6 +612,8 @@ export function DashboardClient({
       deliveryDesc = `will be delivered to your ${deviceLabel} via Google Drive at ${timeLabel}`;
     } else if (config.deliveryMethod === "email") {
       deliveryDesc = `will be emailed to you at ${timeLabel}`;
+    } else if (config.deliveryMethod === "koreader") {
+      deliveryDesc = `will be available via wireless sync at ${timeLabel}`;
     }
 
     return (
@@ -592,20 +623,18 @@ export function DashboardClient({
             Your paper has been prepared
           </p>
           <p className="mt-1 font-body text-sm text-caption">
-            {edition.articleCount} articles from {edition.sourceCount} sources
-            &middot;{" "}
-            {new Date(edition.editionDate).toLocaleDateString("en-US", {
+            {`${edition.articleCount} articles from ${edition.sourceCount} sources · ${formatEditionDate(edition.editionDate, {
               weekday: "long",
               month: "long",
               day: "numeric",
-            })}
+            })}`}
           </p>
           <p className="mt-2 font-body text-sm text-caption">
             It {deliveryDesc}.
           </p>
         </div>
         <div className="border-t border-rule-gray px-5 py-3">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <Button
               onClick={handleGetItNow}
               size="sm"
@@ -639,6 +668,7 @@ export function DashboardClient({
             )}
           </div>
         </div>
+        {renderHeadlinesPreview(edition.sections)}
         {renderScheduleFooter()}
       </div>
     );
@@ -718,7 +748,7 @@ export function DashboardClient({
             </>
           ) : (
             <p className="mt-1 font-body text-sm text-caption">
-              {new Date(editionDate).toLocaleDateString("en-US", {
+              {formatEditionDate(editionDate, {
                 weekday: "long",
                 month: "long",
                 day: "numeric",
@@ -823,6 +853,40 @@ export function DashboardClient({
               </p>
             )}
           </div>
+          {renderHeadlinesPreview(earlyResult.sections)}
+          {renderScheduleFooter()}
+        </div>
+      );
+    }
+
+    if (isKoreader) {
+      return (
+        <div className="newsprint-card overflow-hidden border border-rule-gray border-l-4 border-l-delivered bg-card">
+          <div className="px-5 pt-5 pb-4">
+            <p className="font-headline text-lg font-bold text-ink">
+              Your paper is ready for wireless sync
+            </p>
+            <p className="mt-1 font-body text-sm text-caption">
+              {earlyResult.totalArticles} articles from{" "}
+              {earlyResult.sections.length} sources
+            </p>
+            <p className="mt-2 font-body text-xs text-caption">
+              Sync from KOReader on your device to download today&rsquo;s
+              edition.
+            </p>
+          </div>
+          {earlyResult.epubStoragePath && (
+            <div className="border-t border-rule-gray px-5 py-3">
+              <button
+                onClick={() => handleDownloadResult(earlyResult)}
+                className="flex items-center gap-1.5 font-body text-xs text-caption hover:text-ink"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Download a copy
+              </button>
+            </div>
+          )}
+          {renderHeadlinesPreview(earlyResult.sections)}
           {renderScheduleFooter()}
         </div>
       );
@@ -866,6 +930,7 @@ export function DashboardClient({
             )}
           </div>
         )}
+        {renderHeadlinesPreview(earlyResult.sections)}
         {showScheduleNudge && (
           <div className="border-t border-rule-gray px-5 py-3">
             <p className="font-body text-xs text-caption">
@@ -888,6 +953,11 @@ export function DashboardClient({
 
   function renderDelivered() {
     const edition = todaysEdition!;
+    const formattedDate = formatEditionDate(edition.editionDate, {
+      weekday: "long",
+      month: "long",
+      day: "numeric",
+    });
 
     if (isDownloadMethod) {
       return (
@@ -897,13 +967,7 @@ export function DashboardClient({
               Your morning paper is ready
             </p>
             <p className="mt-1 font-body text-sm text-caption">
-              {edition.articleCount} articles from {edition.sourceCount} sources
-              &middot;{" "}
-              {new Date(edition.editionDate).toLocaleDateString("en-US", {
-                weekday: "long",
-                month: "long",
-                day: "numeric",
-              })}
+              {`${edition.articleCount} articles from ${edition.sourceCount} sources · ${formattedDate}`}
             </p>
           </div>
 
@@ -952,6 +1016,40 @@ export function DashboardClient({
             )}
           </div>
 
+          {renderHeadlinesPreview(edition.sections)}
+          {renderScheduleFooter()}
+        </div>
+      );
+    }
+
+    if (isKoreader) {
+      return (
+        <div className="newsprint-card overflow-hidden border border-rule-gray border-l-4 border-l-delivered bg-card">
+          <div className="px-5 pt-5 pb-4">
+            <p className="font-headline text-lg font-bold text-ink">
+              Your morning paper is ready for wireless sync
+            </p>
+            <p className="mt-1 font-body text-sm text-caption">
+              {`${edition.articleCount} articles from ${edition.sourceCount} sources · ${formattedDate}`}
+            </p>
+            <p className="mt-2 font-body text-xs text-caption">
+              Sync from KOReader on your device to read today&rsquo;s edition.
+            </p>
+          </div>
+
+          {edition.epubStoragePath && (
+            <div className="border-t border-rule-gray px-5 py-3">
+              <button
+                onClick={() => handleDownload(edition)}
+                className="flex items-center gap-1.5 font-body text-xs text-caption hover:text-ink"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Download a copy
+              </button>
+            </div>
+          )}
+
+          {renderHeadlinesPreview(edition.sections)}
           {renderScheduleFooter()}
         </div>
       );
@@ -965,13 +1063,7 @@ export function DashboardClient({
             Your morning paper was {pastTense}
           </p>
           <p className="mt-1 font-body text-sm text-caption">
-            {edition.articleCount} articles from {edition.sourceCount} sources
-            &middot;{" "}
-            {new Date(edition.editionDate).toLocaleDateString("en-US", {
-              weekday: "long",
-              month: "long",
-              day: "numeric",
-            })}
+            {`${edition.articleCount} articles from ${edition.sourceCount} sources · ${formattedDate}`}
           </p>
         </div>
 
@@ -1002,6 +1094,7 @@ export function DashboardClient({
           </div>
         )}
 
+        {renderHeadlinesPreview(edition.sections)}
         {renderScheduleFooter()}
       </div>
     );
@@ -1016,7 +1109,7 @@ export function DashboardClient({
       <div className="newsprint-card overflow-hidden border border-rule-gray border-l-4 border-l-edition-red bg-card">
         <div className="px-5 pt-5 pb-4">
           <p className="font-headline text-lg font-bold text-ink">
-            {isDownloadMethod
+            {isPullMethod
               ? "Today\u2019s paper couldn\u2019t be prepared"
               : "Today\u2019s paper couldn\u2019t be delivered"}
           </p>
@@ -1039,7 +1132,7 @@ export function DashboardClient({
     );
   }
 
-  // \u2500\u2500\u2500 State 11: Empty edition (sources were quiet today) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+  // ─── State 11: Empty edition (sources were quiet today) ────────
 
   function renderEmpty() {
     return (
@@ -1049,20 +1142,71 @@ export function DashboardClient({
             Your sources were quiet today
           </p>
           <p className="mt-2 font-body text-sm text-caption">
-            Nothing fresh worth printing \u2014 your next edition will arrive on
-            schedule.
+            Nothing fresh worth printing &mdash; try again later or add more
+            daily sources.
           </p>
         </div>
         <div className="border-t border-rule-gray px-5 py-3">
-          <Link
-            href="/settings?open=sources"
-            className="letterpress inline-block rounded-md bg-ink px-3 py-1.5 text-sm text-newsprint hover:bg-ink/90"
-          >
-            Add more sources
-          </Link>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              onClick={handleGetItNow}
+              size="sm"
+              className="letterpress bg-ink text-sm text-newsprint hover:bg-ink/90"
+            >
+              Try again
+            </Button>
+            <Link
+              href="/settings?open=sources"
+              className="font-body text-sm font-semibold text-ink underline hover:text-caption"
+            >
+              Manage sources
+            </Link>
+          </div>
         </div>
         {renderScheduleFooter()}
       </div>
+    );
+  }
+
+  // ─── Expandable Today's headlines preview ──────────────────────
+
+  function renderHeadlinesPreview(
+    sections: SectionSummary[] | null | undefined
+  ) {
+    if (!sections || sections.length === 0) return null;
+    const populated = sections.filter(
+      (s) => Array.isArray(s.headlines) && s.headlines.length > 0
+    );
+    if (populated.length === 0) return null;
+
+    return (
+      <details className="group border-t border-rule-gray px-5 py-3">
+        <summary className="flex cursor-pointer list-none items-center justify-between [&::-webkit-details-marker]:hidden">
+          <span className="font-headline text-xs font-bold text-ink">
+            Today&rsquo;s headlines
+          </span>
+          <ChevronDown className="h-3.5 w-3.5 text-caption transition-transform group-open:rotate-180" />
+        </summary>
+        <div className="mt-3 space-y-3">
+          {populated.map((section) => (
+            <div key={section.name}>
+              <p className="font-mono text-[10px] uppercase tracking-wider text-caption">
+                {section.name}
+              </p>
+              <ul className="mt-1 space-y-1">
+                {section.headlines.map((headline, idx) => (
+                  <li
+                    key={`${section.name}-${idx}`}
+                    className="font-body text-xs leading-snug text-ink"
+                  >
+                    &bull; {headline}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </details>
     );
   }
 

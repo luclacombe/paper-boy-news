@@ -24,6 +24,8 @@ export default async function SettingsPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
+  await cleanOrphanedFeeds();
+
   const [config, feeds, catalogData, feedStats, hasDrive, authUser, params] =
     await Promise.all([
       getUserConfig(),
@@ -33,7 +35,6 @@ export default async function SettingsPage({
       hasDriveScope(),
       getAuthUser(),
       searchParams,
-      cleanOrphanedFeeds(),
     ]);
 
   if (!config) redirect("/login");

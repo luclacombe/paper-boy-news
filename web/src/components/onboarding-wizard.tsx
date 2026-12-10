@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import { X } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { useOnboardingState } from "@/hooks/use-onboarding-state";
 import {
@@ -34,13 +35,22 @@ import {
 } from "@/components/ui/select";
 import { LoadingDots } from "@/components/ui/loading-dots";
 import { cn } from "@/lib/utils";
-import { DEVICES, DELIVERY_TIMES, TIMEZONES, GOOGLE_DRIVE_DISABLED, defaultDriveFolderForDevice } from "@/lib/constants";
+import {
+  DEVICES,
+  DELIVERY_TIMES,
+  TIMEZONES,
+  GOOGLE_DRIVE_DISABLED,
+  defaultDriveFolderForDevice,
+  getDeliveryMethodsForDevice,
+  getDefaultDeliveryMethodForDevice,
+  isDeliveryMethodDisabled,
+  normalizeTimezone,
+} from "@/lib/constants";
 import type {
   CatalogBundle,
   CatalogCategory,
   CatalogFeed,
   FeedStat,
-  Device,
   DeliveryMethod,
 } from "@/types";
 
@@ -71,6 +81,18 @@ export function OnboardingWizard({
   // Step 2: custom RSS
   const [customUrl, setCustomUrl] = useState("");
   const [customUrlError, setCustomUrlError] = useState<string | null>(null);
+  const [validatingCustom, setValidatingCustom] = useState(false);
+
+  // Catalog URL set (for distinguishing custom RSS feeds)
+  const catalogUrls = useMemo(() => {
+    const urls = new Set<string>();
+    for (const cat of categories) {
+      for (const f of cat.feeds) {
+        urls.add(f.url);
+      }
+    }
+    return urls;
+  }, [categories]);
 
   // Step 4: account creation
   const [authMode, setAuthMode] = useState<"google" | "email" | null>(null);
@@ -158,18 +180,22 @@ export function OnboardingWizard({
     }
   }
 
-  function addCustomFeed() {
+  async function addCustomFeed() {
     setCustomUrlError(null);
     const trimmed = customUrl.trim();
     if (!trimmed) return;
-    if (
-      !trimmed.startsWith("http://") &&
-      !trimmed.startsWith("https://")
-    ) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(trimmed);
+    } catch {
+      setCustomUrlError("Please enter a valid URL");
+      return;
+    }
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
       setCustomUrlError("URL must start with http:// or https://");
       return;
     }
-    if (!trimmed.includes(".")) {
+    if (!parsedUrl.hostname.includes(".")) {
       setCustomUrlError("Please enter a valid URL");
       return;
     }
@@ -177,105 +203,46 @@ export function OnboardingWizard({
       setCustomUrlError("This feed is already added");
       return;
     }
-    update({
-      feeds: [
-        ...state.feeds,
-        { name: trimmed, url: trimmed, category: "Custom" },
-      ],
-    });
-    setCustomUrl("");
-  }
 
-  function getDeliveryMethodsForDevice(
-    device: Device | null
-  ): { value: DeliveryMethod; label: string; description: string }[] {
-    switch (device) {
-      case "kobo":
-        return [
-          {
-            value: "google_drive",
-            label: "Google Drive",
-            description: "Auto-sync via Kobo's built-in Google Drive",
-          },
-          {
-            value: "local",
-            label: "Download",
-            description: "Download EPUB and transfer manually",
-          },
-          {
-            value: "koreader",
-            label: "Wireless sync",
-            description:
-              "Auto-download over WiFi via KOReader. Requires one-time setup on your device",
-          },
-        ];
-      case "kindle":
-        return [
-          {
-            value: "email",
-            label: "Send-to-Kindle",
-            description: "Deliver via email to your Kindle",
-          },
-          {
-            value: "local",
-            label: "Download",
-            description: "Download EPUB and transfer via USB",
-          },
-          {
-            value: "koreader",
-            label: "Wireless sync",
-            description:
-              "Auto-download via KOReader. Requires jailbreak and setup",
-          },
-        ];
-      case "remarkable":
-        return [
-          {
-            value: "email",
-            label: "Email",
-            description: "Send EPUB to an email address",
-          },
-          {
-            value: "google_drive",
-            label: "Google Drive",
-            description: "Sync via Google Drive. Access from your reMarkable's app",
-          },
-          {
-            value: "local",
-            label: "Download",
-            description: "Download EPUB and transfer via USB or app",
-          },
-          {
-            value: "koreader",
-            label: "Wireless sync",
-            description:
-              "Auto-download over WiFi via KOReader. Requires one-time setup on your device",
-          },
-        ];
-      default:
-        return [
-          {
-            value: "email",
-            label: "Email",
-            description: "Send EPUB to an email address",
-          },
-          {
-            value: "google_drive",
-            label: "Google Drive",
-            description: "Sync via Google Drive. Access your paper from any device",
-          },
-          {
-            value: "local",
-            label: "Download",
-            description: "Download EPUB and transfer to your device",
-          },
-          {
-            value: "koreader",
-            label: "Wireless sync",
-            description:
-              "Auto-download over WiFi via KOReader. Requires third-party app setup",
-          },
-        ];
+    const fallbackName = parsedUrl.hostname.replace(/^www\./, "") || trimmed;
+
+    setValidatingCustom(true);
+    try {
+      const res = await fetch("/api/feeds/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: trimmed }),
+      });
+
+      if (res.status === 401) {
+        // User has not created an account yet (step 4); accept validated HTTP(S) URL
+        update({
+          feeds: [
+            ...state.feeds,
+            { name: fallbackName, url: trimmed, category: "Custom" },
+          ],
+        });
+        setCustomUrl("");
+        return;
+      }
+
+      const data = await res.json();
+      if (!data.valid) {
+        setCustomUrlError(data.error ?? "Invalid feed URL");
+        return;
+      }
+
+      update({
+        feeds: [
+          ...state.feeds,
+          { name: data.name ?? fallbackName, url: trimmed, category: "Custom" },
+        ],
+      });
+      setCustomUrl("");
+    } catch {
+      setCustomUrlError("Failed to validate feed");
+    } finally {
+      setValidatingCustom(false);
     }
   }
 
@@ -312,7 +279,13 @@ export function OnboardingWizard({
 
     setEmailAuthLoading(true);
     const supabase = createClient();
-    const { data, error } = await supabase.auth.signUp({ email, password });
+    const { data, error } = await supabase.auth.signUp({
+      email,
+      password,
+      options: {
+        emailRedirectTo: `${window.location.origin}/api/auth/confirm?next=/onboarding/complete`,
+      },
+    });
 
     if (error) {
       if (error.message.includes("security purposes") || error.message.includes("rate limit")) {
@@ -360,11 +333,10 @@ export function OnboardingWizard({
               label={d.label}
               selected={state.device === d.value}
               onClick={() => {
-                // Set default delivery method and Drive folder for device
-                const methods = getDeliveryMethodsForDevice(d.value);
+                // Set default enabled delivery method and Drive folder for device
                 update({
                   device: d.value,
-                  deliveryMethod: methods[0].value,
+                  deliveryMethod: getDefaultDeliveryMethodForDevice(d.value),
                   googleDriveFolder: defaultDriveFolderForDevice(d.value),
                 });
               }}
@@ -400,7 +372,10 @@ export function OnboardingWizard({
 
   function renderStep2() {
     const feedUrls = new Set(state.feeds.map((f) => f.url));
-    const readingMinutes = Number(state.readingTime) || 15;
+    const customFeeds = state.feeds.filter(
+      (f) => !catalogUrls.has(f.url) || f.category === "Custom"
+    );
+    const readingMinutes = parseInt(state.readingTime, 10) || 15;
     const statsAvailable = hasAnyStats(feedStats);
     const sourceOutput = totalSourceDailyOutput(feedUrls, feedStats);
     const avgArticleMin = avgEstimatedReadMin(feedUrls, feedStats);
@@ -476,32 +451,87 @@ export function OnboardingWizard({
 
         {/* Custom RSS */}
         <div className="ornamental-divider" />
-        <div className="space-y-2">
-          <h3 className="small-caps font-headline text-xs font-bold uppercase tracking-widest text-caption">
-            Custom RSS Feed
-          </h3>
-          <div className="flex gap-2">
-            <Input
-              type="url"
-              value={customUrl}
-              onChange={(e) => setCustomUrl(e.target.value)}
-              placeholder="https://example.com/feed.xml"
-              onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), addCustomFeed())}
-            />
-            <Button
-              type="button"
-              onClick={addCustomFeed}
-              variant="outline"
-              className="letterpress shrink-0 font-body text-sm"
-            >
-              Add
-            </Button>
-          </div>
-          {customUrlError && (
-            <p className="font-body text-xs italic text-edition-red">
-              {customUrlError}
-            </p>
+        <div className="space-y-3">
+          {customFeeds.length > 0 && (
+            <div className="space-y-1.5">
+              <h3 className="small-caps font-headline text-xs font-bold uppercase tracking-widest text-caption">
+                Custom RSS Feeds
+              </h3>
+              <ul className="divide-y divide-rule-gray/40 border border-rule-gray bg-card">
+                {customFeeds.map((feed) => {
+                  let domain = feed.url;
+                  try {
+                    domain = new URL(feed.url).hostname.replace(/^www\./, "");
+                  } catch {
+                    // Keep raw URL
+                  }
+                  return (
+                    <li
+                      key={feed.url}
+                      className="flex items-center justify-between gap-3 px-3 py-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate font-headline text-xs font-bold text-ink">
+                            {feed.name}
+                          </span>
+                        </div>
+                        <p
+                          className="truncate font-mono text-[10px] text-caption"
+                          title={feed.url}
+                        >
+                          {domain !== feed.name ? `${domain} · ${feed.url}` : feed.url}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          update({
+                            feeds: state.feeds.filter((f) => f.url !== feed.url),
+                          })
+                        }
+                        aria-label={`Remove ${feed.name}`}
+                        className="shrink-0 rounded p-1 text-caption transition-colors hover:bg-warm-gray hover:text-ink"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
           )}
+
+          <div className="space-y-2">
+            <h3 className="small-caps font-headline text-xs font-bold uppercase tracking-widest text-caption">
+              Add a Custom RSS Feed
+            </h3>
+            <div className="flex gap-2">
+              <Input
+                type="url"
+                value={customUrl}
+                onChange={(e) => setCustomUrl(e.target.value)}
+                placeholder="https://example.com/feed.xml"
+                onKeyDown={(e) =>
+                  e.key === "Enter" && (e.preventDefault(), addCustomFeed())
+                }
+              />
+              <Button
+                type="button"
+                onClick={addCustomFeed}
+                disabled={validatingCustom}
+                variant="outline"
+                className="letterpress shrink-0 font-body text-sm"
+              >
+                {validatingCustom ? <>Checking<LoadingDots /></> : "Add"}
+              </Button>
+            </div>
+            {customUrlError && (
+              <p className="font-body text-xs italic text-edition-red">
+                {customUrlError}
+              </p>
+            )}
+          </div>
         </div>
 
         {/* Summary */}
@@ -539,7 +569,12 @@ export function OnboardingWizard({
 
   function renderStep3() {
     const methods = getDeliveryMethodsForDevice(state.device);
-    const readingMinutes = Number(state.readingTime) || 15;
+    const readingMinutes = parseInt(state.readingTime, 10) || 15;
+    const normalizedTz = normalizeTimezone(state.timezone);
+    const timezoneOptions =
+      normalizedTz && !TIMEZONES.some((tz) => tz.value === normalizedTz)
+        ? [...TIMEZONES, { value: normalizedTz, label: normalizedTz }]
+        : TIMEZONES;
     const deviceLabel = state.device === "other"
       ? "device"
       : DEVICES.find((d) => d.value === state.device)?.label ?? "device";
@@ -649,14 +684,14 @@ export function OnboardingWizard({
                 Timezone
               </Label>
               <Select
-                value={state.timezone}
+                value={normalizedTz}
                 onValueChange={(v) => update({ timezone: v })}
               >
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {TIMEZONES.map((tz) => (
+                  {timezoneOptions.map((tz) => (
                     <SelectItem key={tz.value} value={tz.value}>
                       {tz.label}
                     </SelectItem>
@@ -684,7 +719,7 @@ export function OnboardingWizard({
             className="space-y-2"
           >
             {methods.map((m) => {
-              const disabled = GOOGLE_DRIVE_DISABLED && m.value === "google_drive";
+              const disabled = isDeliveryMethodDisabled(m.value);
               return (
                 <div key={m.value}>
                   <label
@@ -874,7 +909,8 @@ export function OnboardingWizard({
 
         {/* Why create an account? */}
         <div className="newsprint-card overflow-hidden border border-rule-gray bg-card px-5 py-4 space-y-2.5">
-          {(state.deliveryMethod === "google_drive" || state.deliveryMethod === "email") && (
+          {((state.deliveryMethod === "google_drive" && !GOOGLE_DRIVE_DISABLED) ||
+            state.deliveryMethod === "email") && (
               <div className="flex items-start gap-2">
                 <span className="mt-0.5 font-display text-sm text-edition-red">
                   *
@@ -883,9 +919,9 @@ export function OnboardingWizard({
                   <span className="font-headline font-bold">
                     Recommended: Sign in with Google.
                   </span>{" "}
-                  {state.deliveryMethod === "email"
-                    ? "This lets Paper Boy News deliver your newspaper via Gmail. No app passwords needed."
-                    : "This lets Paper Boy News sync your newspaper to Google Drive automatically."}
+                  {state.deliveryMethod === "google_drive"
+                    ? "This lets Paper Boy News sync your newspaper to Google Drive automatically."
+                    : "One-click setup with no extra password to remember. Your newspaper is sent directly from delivery@paper-boy-news.com."}
                 </p>
               </div>
             )}
@@ -1019,7 +1055,7 @@ export function OnboardingWizard({
               </p>
               <p className="mt-1 font-body text-sm text-caption">
                 We sent a confirmation link to <strong className="text-ink">{email}</strong>.
-                Click the link in the email to activate your account, then sign in.
+                Click the link in the email to activate your account and finish setting up your paper.
               </p>
               <p className="mt-3 font-body text-xs text-caption">
                 Didn&rsquo;t get it? Check your spam folder or{" "}

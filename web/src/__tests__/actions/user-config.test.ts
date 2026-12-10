@@ -98,5 +98,13 @@ describe("updateUserConfig", () => {
     await updateUserConfig({});
     expect(mockUpdate).not.toHaveBeenCalled();
   });
+
+  it("rejects bare numeric readingTime without 'min' suffix", async () => {
+    mockGetAuthUser.mockResolvedValue({ id: "auth-1" });
+    const { updateUserConfig } = await import("@/actions/user-config");
+    await expect(updateUserConfig({ readingTime: "20" })).rejects.toThrow(
+      "Invalid configuration data"
+    );
+  });
 });
 

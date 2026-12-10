@@ -2,7 +2,7 @@
 
 import { useState, useMemo, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
-import { toast } from "sonner";
+import { X } from "lucide-react";
 import { setFeeds } from "@/actions/feeds";
 import { getBundleFeeds } from "@/actions/feed-catalog";
 import { BundleCard } from "@/components/bundle-card";
@@ -238,23 +238,70 @@ export function SourcesSection({
     }
   }
 
-  // Persist all pending changes in a single bulk operation
+  // Catalog URL lookup (used to identify custom RSS feeds)
+  const catalogUrls = useMemo(() => {
+    const urls = new Set<string>();
+    for (const cat of categories) {
+      for (const f of cat.feeds) {
+        urls.add(f.url);
+      }
+    }
+    return urls;
+  }, [categories]);
+
+  // All currently effective feeds (server feeds minus removes plus adds)
+  const effectiveFeeds = useMemo(
+    () => [
+      ...feeds
+        .filter((f) => !pendingRemoves.has(f.id))
+        .map((f) => ({ id: f.id, name: f.name, url: f.url, category: f.category })),
+      ...pendingAdds.map((a) => ({
+        id: null as string | null,
+        name: a.name,
+        url: a.url,
+        category: a.category,
+      })),
+    ],
+    [feeds, pendingAdds, pendingRemoves]
+  );
+
+  // Custom RSS feeds (not in catalog or explicitly categorized as Custom)
+  const customFeeds = useMemo(
+    () =>
+      effectiveFeeds.filter(
+        (f) => !catalogUrls.has(f.url) || f.category === "Custom"
+      ),
+    [effectiveFeeds, catalogUrls]
+  );
+
+  // Remove a custom feed (whether server-persisted or pending add)
+  function handleRemoveCustomFeed(url: string) {
+    const pendingIdx = pendingAdds.findIndex((a) => a.url === url);
+    if (pendingIdx >= 0) {
+      setPendingAdds((prev) => prev.filter((_, i) => i !== pendingIdx));
+      return;
+    }
+    const existing = feeds.find((f) => f.url === url);
+    if (existing) {
+      setPendingRemoves((prev) => new Set(prev).add(existing.id));
+    }
+  }
+
+  // Persist all pending changes in a single bulk operation.
+  // Errors intentionally propagate so SettingsAccordion shows an error toast
+  // instead of a false success toast.
   const persistChanges = useCallback(async () => {
     if (!dirty) return;
-    try {
-      const finalFeeds = [
-        ...feeds
-          .filter((f) => !pendingRemoves.has(f.id))
-          .map((f) => ({ name: f.name, url: f.url, category: f.category })),
-        ...pendingAdds,
-      ];
-      await setFeeds(finalFeeds);
-      setPendingAdds([]);
-      setPendingRemoves(new Set());
-      router.refresh();
-    } catch {
-      toast.error("Failed to save sources");
-    }
+    const finalFeeds = [
+      ...feeds
+        .filter((f) => !pendingRemoves.has(f.id))
+        .map((f) => ({ name: f.name, url: f.url, category: f.category })),
+      ...pendingAdds,
+    ];
+    await setFeeds(finalFeeds);
+    setPendingAdds([]);
+    setPendingRemoves(new Set());
+    router.refresh();
   }, [dirty, feeds, pendingAdds, pendingRemoves, router]);
 
   // Expose save function to parent (for auto-save on collapse)
@@ -362,36 +409,84 @@ export function SourcesSection({
       </div>
 
       {/* Custom RSS */}
-      <div className="space-y-1.5">
-        <Label className="font-headline text-sm text-ink">
-          Paste a feed URL
-        </Label>
-        <div className="flex gap-2">
-          <Input
-            type="url"
-            value={customUrl}
-            onChange={(e) => setCustomUrl(e.target.value)}
-            placeholder="https://example.com/feed.xml"
-            onKeyDown={(e) =>
-              e.key === "Enter" &&
-              (e.preventDefault(), handleAddCustomFeed())
-            }
-          />
-          <Button
-            type="button"
-            onClick={handleAddCustomFeed}
-            variant="outline"
-            disabled={validating}
-            className="letterpress shrink-0 font-body text-sm"
-          >
-            {validating ? <>Checking<LoadingDots /></> : "Add"}
-          </Button>
-        </div>
-        {customUrlError && (
-          <p className="font-body text-xs text-edition-red">
-            {customUrlError}
-          </p>
+      <div className="space-y-2.5">
+        {customFeeds.length > 0 && (
+          <div className="space-y-1.5">
+            <h3 className="font-headline text-sm font-bold text-ink">
+              Custom RSS feeds
+            </h3>
+            <ul className="divide-y divide-rule-gray/40 border border-rule-gray bg-card">
+              {customFeeds.map((feed) => {
+                let domain = feed.url;
+                try {
+                  domain = new URL(feed.url).hostname.replace(/^www\./, "");
+                } catch {
+                  // Keep raw URL if unparseable
+                }
+                return (
+                  <li
+                    key={feed.url}
+                    className="flex items-center justify-between gap-3 px-3 py-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-headline text-xs font-bold text-ink">
+                          {feed.name}
+                        </span>
+                      </div>
+                      <p
+                        className="truncate font-mono text-[10px] text-caption"
+                        title={feed.url}
+                      >
+                        {domain !== feed.name ? `${domain} · ${feed.url}` : feed.url}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveCustomFeed(feed.url)}
+                      aria-label={`Remove ${feed.name}`}
+                      className="shrink-0 rounded p-1 text-caption transition-colors hover:bg-warm-gray hover:text-ink"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         )}
+
+        <div className="space-y-1.5">
+          <Label className="font-headline text-sm text-ink">
+            Paste a feed URL
+          </Label>
+          <div className="flex gap-2">
+            <Input
+              type="url"
+              value={customUrl}
+              onChange={(e) => setCustomUrl(e.target.value)}
+              placeholder="https://example.com/feed.xml"
+              onKeyDown={(e) =>
+                e.key === "Enter" &&
+                (e.preventDefault(), handleAddCustomFeed())
+              }
+            />
+            <Button
+              type="button"
+              onClick={handleAddCustomFeed}
+              variant="outline"
+              disabled={validating}
+              className="letterpress shrink-0 font-body text-sm"
+            >
+              {validating ? <>Checking<LoadingDots /></> : "Add"}
+            </Button>
+          </div>
+          {customUrlError && (
+            <p className="font-body text-xs text-edition-red">
+              {customUrlError}
+            </p>
+          )}
+        </div>
       </div>
 
       {/* Pending changes indicator */}
