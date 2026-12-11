@@ -193,6 +193,28 @@ class TestBuildNewspaper:
             "https://example.com/article/2",
         ]
 
+    @patch("paper_boy.main.build_epub")
+    @patch("paper_boy.main.fetch_feeds")
+    def test_web_only_build_skips_epub(
+        self, mock_fetch, mock_epub, local_config, make_sections
+    ):
+        """build_epub_file=False with build_web_bundle=True skips EPUB generation."""
+        mock_fetch.return_value = make_sections(num_sections=2, articles_per_section=2)
+
+        result = build_newspaper(
+            local_config,
+            issue_date=date(2026, 12, 10),
+            build_epub_file=False,
+            build_web_bundle=True,
+        )
+
+        mock_epub.assert_not_called()
+        assert result.epub_path is None
+        assert result.web_edition is not None
+        assert result.web_edition.content_json["articleCount"] == 4
+        assert result.web_edition.content_json["editionDate"] == "2026-12-10"
+        assert result.file_size_bytes > 0
+
 
 class TestBuildAndDeliver:
     @patch("paper_boy.main.deliver")
