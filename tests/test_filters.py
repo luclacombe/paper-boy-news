@@ -7,6 +7,8 @@ import pytest
 from paper_boy.filters import (
     check_quality,
     detect_paywall,
+    sanitize_html,
+    sanitize_html_for_web,
     strip_bbc_related,
     strip_figcaption_paragraph_dupe,
     strip_junk,
@@ -952,10 +954,21 @@ class TestCheckQuality:
         html = "<p>Author Correction: A figure was mislabeled in the original publication.</p>"
         assert check_quality(html) is True  # rejected
 
-    def test_correction_with_full_article(self):
-        """Long correction + article body should pass."""
+    def test_correction_notice_250_words_rejected(self):
+        """Correction notices between 200 and 399 words are rejected (< 400 threshold)."""
         html = "<p>Correction: The date was wrong.</p><p>" + " ".join(["word"] * 250) + "</p>"
+        assert check_quality(html) is True  # rejected
+
+    def test_correction_with_full_article(self):
+        """Long correction + full article body (>= 400 words) should pass."""
+        html = "<p>Correction: The date was wrong.</p><p>" + " ".join(["word"] * 450) + "</p>"
         assert check_quality(html) is False  # accepted
+
+    def test_ignores_script_and_style_words(self):
+        """Words inside <script> and <style> do not count toward MIN_CLEAN_WORDS."""
+        js_junk = " ".join(["var"] * 300)
+        html = f"<script>{js_junk}</script><style>{js_junk}</style><p>Only ten real words here in this short body.</p>"
+        assert check_quality(html) is True  # rejected
 
 
 # --- Integration: filter ordering ---
@@ -980,3 +993,322 @@ class TestFilterOrdering:
         )
         cleaned = strip_junk(html)
         assert detect_paywall(cleaned) is True
+
+
+# --- Overhaul regression tests (lxml strip_junk, Build 8 rules, trailing, lede, figcaption, paywall, sanitize) ---
+
+
+class TestStripJunkOverhaul:
+    def test_nested_div_and_wrapper_div(self):
+        """lxml traversal strips junk inside wrapper and nested <div>s without dropping wrapper content."""
+        html = (
+            '<div class="article-body">'
+            "<p>Real journalism paragraph.</p>"
+            '<div class="promo"><div>Advertisement</div></div>'
+            "<div><p>Sign up for our daily newsletter</p></div>"
+            "<p>Final paragraph.</p>"
+            "</div>"
+        )
+        result = strip_junk(html)
+        assert "Real journalism paragraph." in result
+        assert "Final paragraph." in result
+        assert "Advertisement" not in result
+        assert "Sign up for our daily newsletter" not in result
+
+    def test_decodes_html_entities(self):
+        """HTML entities (&#8217;, &rsquo;, &nbsp;) are decoded before matching."""
+        html = (
+            "<p>Main story text.</p>"
+            "<p>We&#8217;d love to hear from you! Email us.</p>"
+            "<p>You&nbsp;are&nbsp;now&nbsp;subscribed</p>"
+            "<p>You&rsquo;re reading the Up First newsletter. Subscribe here.</p>"
+        )
+        result = strip_junk(html)
+        assert "Main story text." in result
+        assert "love to hear" not in result
+        assert "subscribed" not in result
+        assert "Up First" not in result
+
+    def test_strips_ft_recommended_aside(self):
+        html = (
+            "<p>FT report text.</p>"
+            '<aside class="n-content-recommended"><h3>Recommended</h3><p>Other FT story</p></aside>'
+            "<p>More FT report text.</p>"
+        )
+        result = strip_junk(html)
+        assert "FT report text." in result
+        assert "More FT report text." in result
+        assert "n-content-recommended" not in result
+        assert "Other FT story" not in result
+
+    @pytest.mark.parametrize("junk", [
+        "Watch: NASA launches Artemis mission to the moon",
+        "See also: How electric grids adapt to heatwaves",
+        "Related: Inside the semiconductor supply chain",
+        "Subscribe to the Daily Tech Podcast on Apple Podcasts and Spotify.",
+        "Must be 21+. Gambling problem? Call 1-800-GAMBLER for help.",
+        "This article contains affiliate links that may earn a commission.",
+        "Bluesky: @reporter.bsky.social",
+        "X: @journalist",
+        "DOI: 10.1038/d41586-026-00123-4",
+        "doi: https://doi.org/10.1038/s41586-025-12345-6",
+        "jane.smith@ft.com",
+        "Jane Doe is a senior columnist at Foreign Policy covering European security.",
+        "John Smith covers ad tech for Marketing Brew.",
+        "This post is part of a paid partnership with Brand X.",
+        "Eater's editorial team was not involved in the creation of this content.",
+        "Explore More Topics",
+    ])
+    def test_build8_junk_rules_stripped(self, junk):
+        html = f"<p>Real content.</p><p>{junk}</p>"
+        result = strip_junk(html)
+        assert "Real content." in result
+        assert junk[:20] not in result
+
+    @pytest.mark.parametrize("safe", [
+        "Watch: " + "the committee examined every clause of the proposed bill over four hours of debate, " * 3,
+        "More from the central bank report showed that inflation cooled significantly in April.",
+        "In your inbox, phishing emails often disguise malicious links as urgent invoices.",
+        "Looking for more data on the market? " + ("sign up for " * 30) + "long paragraph without newsletter trigger.",
+    ])
+    def test_tightened_patterns_preserve_real_prose(self, safe):
+        html = f"<p>{safe}</p>"
+        result = strip_junk(html)
+        assert safe[:25] in result
+
+    def test_strips_inline_em_and_small_preserving_tail(self):
+        html = "<p><em>Advertisement</em>Real text right after.</p>"
+        result = strip_junk(html)
+        assert "Advertisement" not in result
+        assert "Real text right after." in result
+
+
+class TestStripSectionJunkOverhaul:
+    def test_handles_h5_and_bold_only_p_headings(self):
+        html = (
+            "<p>Story body.</p>"
+            "<p><strong>Explore More Topics</strong></p>"
+            "<ul><li>Climate</li><li>Energy</li></ul>"
+        )
+        result = strip_section_junk(html)
+        assert "Story body." in result
+        assert "Explore More Topics" not in result
+        assert "Climate" not in result
+
+    def test_handles_h5_junk_heading(self):
+        html = (
+            "<p>Story body.</p>"
+            "<h5>Related content</h5>"
+            "<p>Other link 1</p>"
+        )
+        result = strip_section_junk(html)
+        assert "Story body." in result
+        assert "Related content" not in result
+        assert "Other link 1" not in result
+
+
+class TestStripTrailingJunkOverhaul:
+    def test_strips_multiple_consecutive_trailing_junk_elements(self):
+        """Does NOT break on the last match — strips ALL consecutive trailing junk."""
+        html = (
+            "<p>Final story paragraph.</p>"
+            "<p>Reporting by John Smith; editing by Jane Doe</p>"
+            "<p>AP Sports: https://apnews.com/sports</p>"
+        )
+        result = strip_trailing_junk(html)
+        assert "Final story paragraph." in result
+        assert "Reporting by John Smith" not in result
+        assert "AP Sports" not in result
+
+    def test_unwraps_single_article_or_div_wrapper(self):
+        html = (
+            "<article>"
+            "<p>Body paragraph.</p>"
+            "<p>Reporting by Jane Doe</p>"
+            "<p>Got a tip? tips@example.com</p>"
+            "</article>"
+        )
+        result = strip_trailing_junk(html)
+        assert "Body paragraph." in result
+        assert "Reporting by Jane Doe" not in result
+        assert "Got a tip" not in result
+
+    def test_caps_writing_by_at_200_chars(self):
+        long_prose = (
+            "Writing by candlelight in the nineteenth century forced novelists to adapt their "
+            "daily routines and working habits around seasonal daylight, a practice historians "
+            "continue to study across European archives and private letter collections today."
+        )
+        assert len(long_prose) > 200
+        html = f"<p>First paragraph.</p><p>{long_prose}</p>"
+        result = strip_trailing_junk(html)
+        assert "Writing by candlelight" in result
+
+    def test_correction_removes_only_that_paragraph_not_to_end(self):
+        html = (
+            "<p>First paragraph.</p>"
+            "<p>Correction: An earlier version misstated the year.</p>"
+            "<p>Subsequent real paragraph that must remain.</p>"
+        )
+        result = strip_trailing_junk(html)
+        assert "First paragraph." in result
+        assert "Correction:" not in result
+        assert "Subsequent real paragraph that must remain." in result
+
+    def test_unicode_accented_and_initial_bylines(self):
+        html = (
+            "<p>Story conclusion.</p>"
+            "<p>By Jos\u00e9 Garc\u00eda, J. R. Smith</p>"
+        )
+        result = strip_trailing_junk(html)
+        assert "Story conclusion." in result
+        assert "Jos\u00e9" not in result
+
+    def test_leading_byline_not_treated_as_trailing_in_short_article(self):
+        html = (
+            "<p>By Imran Amed</p>"
+            "<p>Real body paragraph one.</p>"
+            "<p>Real body paragraph two.</p>"
+        )
+        result = strip_trailing_junk(html)
+        assert "Real body paragraph one." in result
+        assert "Real body paragraph two." in result
+
+
+class TestStripLedeAndFigcaptionOverhaul:
+    def test_lede_dupe_checks_em_tail_text(self):
+        """<p><em>Lead</em> followed by more text is NOT an em-only lede."""
+        html = (
+            "<p><em>Oil prices rose on Monday morning</em> after OPEC announced supply cuts.</p>"
+            "<p>Oil prices rose on Monday morning in London trading.</p>"
+        )
+        result = strip_lede_dupe(html)
+        assert result.count("Oil prices rose") == 2
+
+    def test_lede_dupe_requires_similarity_ratio(self):
+        """Short <em> contained inside a much longer <p> is NOT stripped."""
+        html = (
+            "<em>Oil prices rose sharply on Monday morning.</em>"
+            "<p>Oil prices rose sharply on Monday morning after ministers met in Vienna to "
+            "debate production quotas, surprising analysts who had expected output targets "
+            "to remain unchanged through the autumn quarter.</p>"
+        )
+        result = strip_lede_dupe(html)
+        assert "ministers met in Vienna" in result
+
+    def test_figcaption_dupe_skips_empty_p_and_normalizes_quotes(self):
+        html = (
+            "<figure><img src='a.jpg'/>"
+            "<figcaption>Biden\u2019s speech at the summit.</figcaption></figure>"
+            "<p></p>"
+            "<p>Biden's speech at the summit — AP Photo</p>"
+            "<p>Real article paragraph.</p>"
+        )
+        result = strip_figcaption_paragraph_dupe(html)
+        assert "AP Photo" not in result
+        assert "Real article paragraph." in result
+
+
+class TestDetectPaywallOverhaul:
+    def test_generic_phrase_allowed_in_long_free_article(self):
+        """Generic registration phrasing in a >600-word free article is NOT flagged."""
+        long_body = "<p>" + " ".join(["journalism"] * 700) + "</p>"
+        html = long_body + "<p>Register for free to attend our live reader Q&A next week.</p>"
+        assert detect_paywall(html) is False
+
+    def test_strong_paywall_phrase_still_flagged_in_long_text(self):
+        long_body = "<p>" + " ".join(["word"] * 700) + "</p>"
+        html = long_body + "<p>This article is for subscribers only.</p>"
+        assert detect_paywall(html) is True
+
+
+class TestSanitizeHtml:
+    def test_epub_sanitize_allows_code_tables_and_drops_id(self):
+        html = (
+            '<div class="box" id="bad-id">'
+            "<pre><code>x = 1</code></pre>"
+            "<p><kbd>Ctrl</kbd> <samp>ok</samp> <del>old</del> <s>strike</s></p>"
+            '<table><caption>Data</caption><tfoot><tr><td colspan="2" rowspan="1">Sum</td></tr></tfoot></table>'
+            "<script>alert(1)</script>"
+            "</div>"
+        )
+        cleaned = sanitize_html(html)
+        assert "<script>" not in cleaned
+        assert "bad-id" not in cleaned
+        assert 'class="box"' in cleaned
+        assert "<pre><code>x = 1</code></pre>" in cleaned
+        assert "<kbd>Ctrl</kbd>" in cleaned
+        assert "<del>old</del>" in cleaned
+        assert "<caption>Data</caption>" in cleaned
+        assert "<tfoot>" in cleaned
+        assert 'colspan="2"' in cleaned
+        assert 'rowspan="1"' in cleaned
+
+    def test_web_sanitize_preserves_paperboy_placeholders_and_strips_trackers(self):
+        html = (
+            '<p class="lead" id="p1" style="color:red">Hello <a href="https://example.com" title="Ex">link</a></p>'
+            '<a href="pb-img:0">bad link</a>'
+            '<h1>Should unwrap</h1>'
+            '<h2>Keep heading</h2>'
+            '<img src="__paperboy_img_0__" alt="Test" title="Caption" class="hero">'
+            '<img src="pb-img:1" alt="Second">'
+            '<img src="https://tracker.evil.com/pixel.gif" alt="Pixel">'
+            '<img src="javascript:alert(1)" alt="XSS">'
+            '<table class="t"><tr><th colspan="2">H</th></tr><tr><td rowspan="2">V</td></tr></table>'
+            "<script>alert(1)</script>"
+        )
+        cleaned = sanitize_html_for_web(html)
+        assert '<img src="__paperboy_img_0__" alt="Test" title="Caption">' in cleaned
+        assert '<img src="pb-img:1" alt="Second">' in cleaned
+        assert "tracker.evil.com" not in cleaned
+        assert "Pixel" not in cleaned
+        assert "javascript:" not in cleaned
+        assert "<script>" not in cleaned
+        assert "class=" not in cleaned
+        assert "id=" not in cleaned
+        assert "style=" not in cleaned
+        assert "<h1>" not in cleaned
+        assert "<h2>Keep heading</h2>" in cleaned
+        assert 'rel="noopener noreferrer"' in cleaned
+        assert 'href="pb-img:0"' not in cleaned
+        assert 'colspan="2"' in cleaned
+        assert 'rowspan="2"' in cleaned
+
+    def test_web_sanitize_fallback_without_nh3(self, monkeypatch):
+        import builtins
+
+        real_import = builtins.__import__
+
+        def _no_nh3(name, *args, **kwargs):
+            if name == "nh3":
+                raise ImportError("no nh3")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _no_nh3)
+        html = (
+            '<p class="x" style="color:red">Safe</p>'
+            '<script>evil()</script>'
+            '<img src="__paperboy_img_0__" alt="Test">'
+            '<img src="https://tracker.example.com/1x1.gif">'
+        )
+        cleaned = sanitize_html_for_web(html)
+        assert "<script>" not in cleaned
+        assert "class=" not in cleaned
+        assert "style=" not in cleaned
+        assert '__paperboy_img_0__' in cleaned
+        assert "tracker.example.com" not in cleaned
+
+
+class TestDPReviewTrailingCommentWidget:
+    def test_strips_about_author_and_loading_comments_section(self):
+        html = (
+            "<section><p>Photography story body with real reporting.</p></section>"
+            "<section><p>About the Author: Jane Doe is a community manager.</p>"
+            "<div>View 7 comments</div><div>Forum View</div>"
+            "<span>Loading comments…</span></section>"
+        )
+        cleaned = strip_trailing_junk(html)
+        assert "Photography story body" in cleaned
+        assert "About the Author" not in cleaned
+        assert "Loading comments" not in cleaned
+
