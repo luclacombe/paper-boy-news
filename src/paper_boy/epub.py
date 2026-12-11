@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import email.utils
+import hashlib
+import html as _html_mod
 import random
+import re
 import uuid
 from collections import OrderedDict
 from datetime import date, datetime
@@ -19,16 +22,22 @@ from paper_boy.cover import generate_cover
 from paper_boy.feeds import IMG_PLACEHOLDER_PREFIX, Section
 from paper_boy.filters import sanitize_html
 
+# Safety-net regex to strip any unreplaced placeholder <img> tags before EPUB write
+_UNREPLACED_IMG_RE = re.compile(
+    rf"<img\b[^>]*{re.escape(IMG_PLACEHOLDER_PREFIX)}\d+__[^>]*?/?>",
+    re.IGNORECASE,
+)
+_EMPTY_FIGURE_RE = re.compile(r"<figure\b[^>]*>\s*</figure>", re.IGNORECASE)
+
 # CSS optimized for e-reader displays (Kobo, Kindle, reMarkable)
-# Avoids CSS Grid/Flexbox, complex selectors, and custom fonts (poorly supported)
-# Minimum gray = #555 for e-ink readability
+# Uses inherit/currentColor for primary text so e-reader dark mode works cleanly,
+# with a minimum light-mode muted gray of #555 for e-ink readability.
 STYLESHEET = """
 body {
     font-family: serif;
     font-size: 1.05em;
     line-height: 1.7;
     margin: 1em;
-    color: #1a1a1a;
 }
 h1 {
     font-size: 1.4em;
@@ -64,20 +73,63 @@ p {
 }
 hr {
     border: none;
-    border-top: 1px solid #ddd;
+    border-top: 1px solid #555;
     margin: 1em 3em;
-}
-.article-body > p:first-child {
-    text-indent: 0;
 }
 .article-body > p {
     text-indent: 1.5em;
     margin-top: 0.2em;
     margin-bottom: 0.2em;
 }
+.article-body > p:first-child,
+.article-body > h2 + p,
+.article-body > h3 + p,
+.article-body > h4 + p,
+.article-body > figure + p,
+.article-body > blockquote + p,
+h2 + p,
+h3 + p,
+h4 + p,
+figure + p,
+blockquote + p {
+    text-indent: 0;
+}
+ul, ol {
+    margin: 0.6em 0 0.6em 1.5em;
+    padding: 0;
+}
+li {
+    margin: 0.25em 0;
+}
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 1em 0;
+    font-size: 0.9em;
+}
+th, td {
+    border: 1px solid #555;
+    padding: 0.4em 0.6em;
+    text-align: left;
+    vertical-align: top;
+}
+th {
+    font-weight: bold;
+}
+pre, code {
+    font-family: monospace;
+    font-size: 0.9em;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+pre {
+    margin: 0.8em 0;
+    padding: 0.5em 0.8em;
+    border-left: 2px solid #555;
+}
 .article-meta {
     font-size: 0.85em;
-    color: #444;
+    color: #555;
     margin-bottom: 1em;
     font-style: italic;
 }
@@ -98,9 +150,16 @@ hr {
 }
 .front-date {
     text-align: center;
-    color: #444;
+    color: #555;
     font-style: italic;
     margin-bottom: 1.5em;
+}
+.front-hint {
+    text-align: center;
+    font-size: 0.75em;
+    color: #555;
+    letter-spacing: 0.1em;
+    margin-top: 0.8em;
 }
 .section-title {
     font-size: 0.85em;
@@ -112,14 +171,27 @@ hr {
     color: #555;
     font-weight: normal;
 }
+.article-dots {
+    text-align: center;
+    font-size: 0.75em;
+    margin: 0 0 0.4em;
+    letter-spacing: 0.2em;
+}
+.article-dot-active {
+    color: currentColor;
+}
+.article-dot-inactive {
+    text-decoration: none;
+    color: #555;
+}
 .toc-category {
     margin: 2em 0 0.3em 0;
     font-weight: bold;
     font-size: 1.5em;
     text-transform: uppercase;
     letter-spacing: 0.08em;
-    color: #1a1a1a;
-    border-bottom: 2px solid #333;
+    color: inherit;
+    border-bottom: 2px solid currentColor;
     padding-bottom: 0.2em;
 }
 .toc-section {
@@ -127,7 +199,7 @@ hr {
     font-size: 1em;
     font-weight: bold;
     font-style: italic;
-    color: #333;
+    color: inherit;
 }
 .toc-article {
     margin: 0.15em 0 0.15em 1.2em;
@@ -136,7 +208,7 @@ hr {
 }
 .toc-article a {
     text-decoration: none;
-    color: #1a1a1a;
+    color: inherit;
 }
 .category-divider {
     margin-top: 5%;
@@ -144,7 +216,7 @@ hr {
     page-break-before: always;
 }
 .category-rule-top {
-    border-top: 3px solid #333;
+    border-top: 3px solid currentColor;
     width: 60%;
     margin: 0 auto 0.6em;
 }
@@ -161,14 +233,42 @@ hr {
 }
 .category-sources {
     font-size: 1.1em;
-    color: #444;
+    color: #555;
     margin-top: 1.5em;
     text-align: center;
     letter-spacing: 0.03em;
 }
 .category-sources a {
     text-decoration: none;
-    color: #444;
+    color: #555;
+}
+.cat-nav-link {
+    text-decoration: none;
+    color: #555;
+}
+.end-rule {
+    border-top: 1px solid #555;
+    width: 30%;
+    margin: 0 auto;
+}
+.end-signoff {
+    font-size: 1.05em;
+    font-style: italic;
+    color: inherit;
+    text-align: center;
+    margin: 0 0 0.3em;
+}
+.end-footer {
+    font-size: 0.75em;
+    color: #555;
+    margin: 0;
+    text-align: center;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+}
+.end-footer a {
+    text-decoration: none;
+    color: #555;
 }
 img {
     max-width: 100%;
@@ -189,7 +289,7 @@ figure img {
 }
 figcaption {
     font-size: 0.8em;
-    color: #444;
+    color: #555;
     font-style: italic;
     margin-top: 0.3em;
     text-align: center;
@@ -200,7 +300,33 @@ blockquote {
     font-style: italic;
     border-left: 3px solid #555;
     padding-left: 1em;
-    color: #222;
+    color: inherit;
+}
+@media (prefers-color-scheme: dark) {
+    .article-meta,
+    .article-source,
+    .front-date,
+    .front-hint,
+    .section-title,
+    .article-dot-inactive,
+    .category-sources,
+    .category-sources a,
+    .cat-nav-link,
+    .end-footer,
+    .end-footer a,
+    figcaption {
+        color: #b0b0b0;
+    }
+    hr,
+    th,
+    td,
+    pre,
+    blockquote,
+    .article-source,
+    .category-rule-bottom,
+    .end-rule {
+        border-color: #888;
+    }
 }
 """
 
@@ -316,7 +442,7 @@ def build_epub(
 
     # --- Cover ---
     cover_bytes = generate_cover(config.newspaper.title, sections, issue_date)
-    book.set_cover("cover.jpg", cover_bytes)
+    book.set_cover("cover.jpg", cover_bytes, create_page=False)
 
     # --- Stylesheet ---
     css = epub.EpubItem(
@@ -333,7 +459,7 @@ def build_epub(
     if logo_file.exists():
         logo_filename = "images/pb_logo.png"
         with Image.open(logo_file) as logo_im:
-            logo_im.thumbnail((120, 120), Image.LANCZOS)
+            logo_im.thumbnail((120, 120), Image.Resampling.LANCZOS)
             buf = BytesIO()
             logo_im.save(buf, format="PNG")
             logo_bytes = buf.getvalue()
@@ -379,6 +505,8 @@ def build_epub(
     toc_entries = []
     article_index = 0
     category_divider_idx = 0
+    # SHA-256 -> embedded EPUB image path for cross-article deduplication
+    embedded_images: dict[str, str] = {}
 
     # Front page / custom TOC page
     front_page = _build_front_page(
@@ -428,24 +556,36 @@ def build_epub(
                 )
                 chapter.add_item(css)
 
-                # Embed article images into the EPUB
+                # Embed article images into the EPUB (deduplicated by SHA-256)
                 for img_idx, img in enumerate(article.images):
-                    filename = f"images/article_{article_index:03d}_{img_idx + 1:02d}.jpg"
-                    img_uid = f"article_{article_index:03d}_img_{img_idx + 1:02d}"
+                    img_hash = hashlib.sha256(img.data).hexdigest()
+                    if img_hash in embedded_images:
+                        filename = embedded_images[img_hash]
+                    else:
+                        filename = f"images/article_{article_index:03d}_{img_idx + 1:02d}.jpg"
+                        img_uid = f"article_{article_index:03d}_img_{img_idx + 1:02d}"
 
-                    epub_img = epub.EpubImage(
-                        uid=img_uid,
-                        file_name=filename,
-                        media_type="image/jpeg",
-                        content=img.data,
-                    )
-                    book.add_item(epub_img)
+                        epub_img = epub.EpubImage(
+                            uid=img_uid,
+                            file_name=filename,
+                            media_type="image/jpeg",
+                            content=img.data,
+                        )
+                        book.add_item(epub_img)
+                        embedded_images[img_hash] = filename
 
                     # Replace placeholder in chapter HTML with actual EPUB path
                     placeholder = f"{IMG_PLACEHOLDER_PREFIX}{img_idx}__"
                     chapter.content = chapter.content.replace(
                         placeholder.encode("utf-8"), filename.encode("utf-8")
                     )
+
+                # Safety net: strip any unreplaced __paperboy_img_N__ <img> tags
+                if IMG_PLACEHOLDER_PREFIX.encode("utf-8") in chapter.content:
+                    cleaned_str = chapter.content.decode("utf-8")
+                    cleaned_str = _UNREPLACED_IMG_RE.sub("", cleaned_str)
+                    cleaned_str = _EMPTY_FIGURE_RE.sub("", cleaned_str)
+                    chapter.content = cleaned_str.encode("utf-8")
 
                 book.add_item(chapter)
                 spine_items.append(chapter)
@@ -518,14 +658,13 @@ def _build_front_page(
     section_first_files: dict[int, str] | None = None,
 ) -> epub.EpubHtml:
     """Build a front page with a table of contents listing."""
-    date_str = issue_date.strftime("%A, %B %d, %Y")
+    date_str = _html_mod.escape(issue_date.strftime("%A, %B %d, %Y"))
+    safe_paper_title = _html_mod.escape(config.newspaper.title)
 
     html_parts = [
-        f'<h1 class="front-title">{config.newspaper.title}</h1>',
+        f'<h1 class="front-title">{safe_paper_title}</h1>',
         f'<p class="front-date">{date_str}</p>',
-        '<p style="text-align:center; font-size:0.75em; color:#888;'
-        ' letter-spacing:0.1em; margin-top:0.8em;">'
-        '\u2014 Tap to jump to any section \u2014</p>',
+        '<p class="front-hint">\u2014 Tap to jump to any section \u2014</p>',
     ]
 
     article_index = 0
@@ -533,30 +672,33 @@ def _build_front_page(
     for cat_name, cat_sections in category_groups:
         if has_categories:
             cat_href = f"category_{cat_divider_idx:02d}.xhtml"
+            safe_cat = _html_mod.escape(cat_name)
             html_parts.append(
                 f'<h2 class="toc-category">'
                 f'<a href="{cat_href}" style="text-decoration:none; color:inherit;">'
-                f'{cat_name}</a></h2>'
+                f'{safe_cat}</a></h2>'
             )
             cat_divider_idx += 1
 
         for section in cat_sections:
             if not section.articles:
                 continue
+            safe_section = _html_mod.escape(section.name)
             first_file = section_first_files.get(id(section)) if section_first_files else None
             if first_file:
                 html_parts.append(
                     f'<p class="toc-section">'
                     f'<a href="{first_file}" style="text-decoration:none; color:inherit;">'
-                    f'{section.name}</a></p>'
+                    f'{safe_section}</a></p>'
                 )
             else:
-                html_parts.append(f'<p class="toc-section">{section.name}</p>')
+                html_parts.append(f'<p class="toc-section">{safe_section}</p>')
             for article in section.articles:
                 article_index += 1
+                safe_title = _html_mod.escape(article.title)
                 html_parts.append(
                     f'<p class="toc-article">'
-                    f'\u25b8 <a href="article_{article_index:03d}.xhtml">{article.title}</a>'
+                    f'\u25b8 <a href="article_{article_index:03d}.xhtml">{safe_title}</a>'
                     f"</p>"
                 )
 
@@ -582,12 +724,13 @@ def _build_category_divider(
     for s in cat_sections:
         if not s.articles:
             continue
+        safe_name = _html_mod.escape(s.name)
         first_file = section_first_files.get(id(s)) if section_first_files else None
         if first_file:
-            source_parts.append(f'<a href="{first_file}">{s.name}</a>')
+            source_parts.append(f'<a href="{first_file}">{safe_name}</a>')
         else:
-            source_parts.append(s.name)
-    feed_names = f" \u2009\u00b7\u2009 ".join(source_parts)
+            source_parts.append(safe_name)
+    feed_names = " \u2009\u00b7\u2009 ".join(source_parts)
 
     logo_html = ""
     if logo_filename:
@@ -600,16 +743,15 @@ def _build_category_divider(
         )
 
     # Navigation links — left/right aligned via table (e-reader safe)
-    link_style = "text-decoration:none; color:#888;"
     nav_html = ""
     if prev_href or next_href:
         back_label = "Contents" if prev_href == "front_page.xhtml" else "Previous"
         left = (
-            f'<a href="{prev_href}" style="{link_style}">\u25c2 {back_label}</a>'
+            f'<a href="{prev_href}" class="cat-nav-link">\u25c2 {back_label}</a>'
             if prev_href else ""
         )
         right = (
-            f'<a href="{next_href}" style="{link_style}">Next \u25b8</a>'
+            f'<a href="{next_href}" class="cat-nav-link">Next \u25b8</a>'
             if next_href else ""
         )
         nav_html = (
@@ -621,10 +763,11 @@ def _build_category_divider(
             '</tr></table>'
         )
 
+    safe_category_upper = _html_mod.escape(category_name.upper())
     html = (
         '<div class="category-divider">'
         '<div class="category-rule-top"></div>'
-        f'<div class="category-name">{category_name.upper()}</div>'
+        f'<div class="category-name">{safe_category_upper}</div>'
         '<div class="category-rule-bottom"></div>'
         f'<p class="category-sources" style="margin-top:15%;">{feed_names}</p>'
         f'{logo_html}'
@@ -638,7 +781,6 @@ def _build_category_divider(
     )
     divider.content = html.encode("utf-8")
     return divider
-
 
 
 def _format_article_date(date_str: str) -> str:
@@ -655,7 +797,6 @@ def _format_article_date(date_str: str) -> str:
 
     # Try ISO 8601 (e.g. "2026-03-07T12:00:00Z")
     try:
-        # Handle trailing Z
         cleaned = date_str.replace("Z", "+00:00")
         dt = datetime.fromisoformat(cleaned)
         return dt.strftime("%B %-d, %Y")
@@ -679,21 +820,26 @@ def _build_article_chapter(
     """
     meta_parts = []
     if article.author:
-        meta_parts.append(f'<span class="author">{article.author}</span>')
+        safe_author = _html_mod.escape(article.author)
+        meta_parts.append(f'<span class="author">{safe_author}</span>')
     if article.date:
-        meta_parts.append(_format_article_date(article.date))
+        safe_date = _html_mod.escape(_format_article_date(article.date))
+        meta_parts.append(safe_date)
     meta_line = " &middot; ".join(meta_parts) if meta_parts else ""
+    meta_html = f'<p class="article-meta">{meta_line}</p>\n' if meta_line else ""
 
     # Show domain instead of full URL
-    domain = urlparse(article.url).netloc.removeprefix("www.")
+    domain = _html_mod.escape(urlparse(article.url).netloc.removeprefix("www."))
 
     # Sanitize article body HTML to strip <script>, event handlers, etc.
     safe_content = sanitize_html(article.html_content) if article.html_content else ""
+    safe_section_name = _html_mod.escape(section_name)
+    safe_title = _html_mod.escape(article.title)
 
     # Source name + article position dots on every article
     section_header = (
         f'<div class="section-title">'
-        f'\u25c6 {section_name} \u25c6</div>\n'
+        f'\u25c6 {safe_section_name} \u25c6</div>\n'
     )
     if section_article_count > 1 and section_start_index > 0:
         dots = []
@@ -701,24 +847,21 @@ def _build_article_chapter(
             idx = section_start_index + i
             href = f"article_{idx:03d}.xhtml"
             if idx == article_index:
-                dots.append('<span style="color:#333;">\u25cf</span>')
+                dots.append('<span class="article-dot-active">\u25cf</span>')
             else:
                 dots.append(
-                    f'<a href="{href}" style="text-decoration:none;'
-                    f' color:#999;">\u25cb</a>'
+                    f'<a href="{href}" class="article-dot-inactive">\u25cb</a>'
                 )
         dot_html = " \u2009 ".join(dots)
-        section_header += (
-            f'<p style="text-align:center; font-size:0.75em;'
-            f' margin:0 0 0.4em; letter-spacing:0.2em;">{dot_html}</p>\n'
-        )
+        section_header += f'<p class="article-dots">{dot_html}</p>\n'
 
-    html = f"""{section_header}<h1>{article.title}</h1>
-<p class="article-meta">{meta_line}</p>
-<div class="article-body">
-{safe_content}
-</div>
-<p class="article-source">via {domain}</p>"""
+    html = (
+        f"{section_header}"
+        f"<h1>{safe_title}</h1>\n"
+        f"{meta_html}"
+        f'<div class="article-body">\n{safe_content}\n</div>\n'
+        f'<p class="article-source">via {domain}</p>'
+    )
 
     chapter = epub.EpubHtml(
         title=article.title,
@@ -770,19 +913,15 @@ def _build_end_page(
 
     html = (
         '<div style="margin-top:15%; text-align:center;">'
-        '<div style="border-top:1px solid #999; width:30%; margin:0 auto 1.2em;"></div>'
-        f'<p style="font-size:1.05em; font-style:italic; color:#333;'
-        f' text-align:center; margin:0 0 0.3em;">{line1}</p>'
-        f'<p style="font-size:1.05em; font-style:italic; color:#333;'
-        f' text-align:center; margin:0;">{line2}</p>'
-        '<div style="border-top:1px solid #999; width:30%; margin:1.2em auto 0;"></div>'
+        '<div class="end-rule" style="margin-bottom:1.2em;"></div>'
+        f'<p class="end-signoff">{_html_mod.escape(line1)}</p>'
+        f'<p class="end-signoff" style="margin:0;">{_html_mod.escape(line2)}</p>'
+        '<div class="end-rule" style="margin-top:1.2em;"></div>'
         '</div>'
         '<div style="margin-top:30%; text-align:center;">'
         f'{logo_html}'
-        '<p style="font-size:0.75em; color:#888; margin:0;'
-        ' text-align:center; letter-spacing:0.1em; text-transform:uppercase;">'
-        '| <a href="front_page.xhtml" style="text-decoration:none;'
-        ' color:#888;">Paper Boy News</a> |</p>'
+        '<p class="end-footer">'
+        '| <a href="front_page.xhtml">Paper Boy News</a> |</p>'
         '</div>'
     )
 
@@ -793,5 +932,3 @@ def _build_end_page(
     )
     page.content = html.encode("utf-8")
     return page
-
-

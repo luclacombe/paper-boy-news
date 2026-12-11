@@ -46,8 +46,31 @@ feeds:
     config = load_config(path)
     assert config.newspaper.title == "Morning Digest"
     assert config.newspaper.language == "en"
+    assert config.newspaper.image_max_width == 600
+    assert config.newspaper.image_max_height == 900
+    assert config.newspaper.image_quality == 72
+    assert config.newspaper.image_min_dimension == 100
+    assert config.newspaper.image_max_per_article == 8
     assert config.delivery.method == "local"
     assert config.delivery.keep_days == 30
+
+
+def test_load_config_custom_image_settings():
+    path = _write_config("""
+newspaper:
+  image_max_width: 500
+  image_max_height: 750
+  image_quality: 65
+  image_max_per_article: 4
+feeds:
+  - name: "News"
+    url: "https://example.com/rss"
+""")
+    config = load_config(path)
+    assert config.newspaper.image_max_width == 500
+    assert config.newspaper.image_max_height == 750
+    assert config.newspaper.image_quality == 65
+    assert config.newspaper.image_max_per_article == 4
 
 
 def test_load_config_no_feeds():

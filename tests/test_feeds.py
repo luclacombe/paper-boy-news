@@ -2283,7 +2283,7 @@ class TestRecoverImagesFromHtml:
         assert result.count("cdn.example.com/hero.jpg") == 1
 
     def test_recovers_all_valid_images(self):
-        """All valid images in the content container are recovered."""
+        """Recovered HTML images are capped at 5 to prevent gallery floods."""
         extracted = "<p>Text only.</p>"
         imgs = "".join(
             f'<img src="https://cdn.example.com/img{i}.jpg" alt=""/>'
@@ -2291,7 +2291,7 @@ class TestRecoverImagesFromHtml:
         )
         raw = f"<html><body><article>{imgs}</article></body></html>"
         result = _recover_images_from_html(extracted, raw)
-        assert result.count("<img") == 10
+        assert result.count("<img") == 5
 
     def test_prefers_data_src(self):
         """Lazy-loaded data-src is preferred over src."""
@@ -2581,10 +2581,17 @@ class TestFetchBofFeed:
         section = _fetch_bof_feed(feed_cfg, local_config)
         assert len(section.articles) == 0
 
+    @patch("paper_boy.feeds._download_image")
     @patch("paper_boy.feeds._fetch_page")
-    def test_extracts_images_from_fusion_json(self, mock_fetch, local_config):
-        """Image content_elements are extracted into <figure> tags."""
+    def test_extracts_images_from_fusion_json(self, mock_fetch, mock_dl, local_config):
+        """Image content_elements are extracted and processed into ArticleImage + <figure>."""
+        from io import BytesIO
+        from PIL import Image
         from paper_boy.config import FeedConfig
+
+        buf = BytesIO()
+        Image.new("RGB", (300, 200), "red").save(buf, format="JPEG")
+        mock_dl.return_value = buf.getvalue()
 
         fusion_json = json.dumps({
             "content_elements": [
@@ -2619,7 +2626,9 @@ class TestFetchBofFeed:
         section = _fetch_bof_feed(feed_cfg, local_config)
         assert len(section.articles) >= 1
         html = section.articles[0].html_content
-        assert "TEST123.jpg" in html or "paperboy_img" in html.lower() or "<figure" in html
+        assert "paperboy_img" in html.lower()
+        assert len(section.articles[0].images) == 1
+        assert "Spring collection debut" in html
 
     @patch("paper_boy.feeds._fetch_page")
     def test_image_fallback_to_original_url(self, mock_fetch, local_config):
@@ -3226,13 +3235,13 @@ class TestRecoverImagesFromJson:
         assert len(result) == 1
 
     def test_integration_with_recover_images(self):
-        """JSON recovery integrates with _recover_images_from_html."""
+        """JSON recovery integrates with _recover_images_from_html and passes caption as title."""
         state = {
             "transformed": {"article": {
                 "headerProps": {"lede": {
                     "contentType": "photo",
                     "sources": {"xl": {"url": "https://media.wired.com/photo.jpg"}},
-                    "altText": "Test photo", "caption": "", "credit": "",
+                    "altText": "Test photo", "caption": "Editorial caption here", "credit": "",
                 }},
                 "body": [],
             }}
@@ -3241,4 +3250,13 @@ class TestRecoverImagesFromJson:
         extracted = "<p>Article text with no images.</p>"
         result = _recover_images_from_html(extracted, raw, "https://www.wired.com/story/test/")
         assert "photo.jpg" in result
+        assert 'title="Editorial caption here"' in result
         assert "Article text" in result
+
+
+class TestExtractionHardening:
+    def test_is_junk_figcaption_mixed_case_not_dropped(self):
+        """Mixed-case multi-word short captions (3-30 chars) are NOT treated as ALL-CAPS junk."""
+        assert _is_junk_figcaption("A forest in Oregon", "") is False
+        assert _is_junk_figcaption("President Biden speaks", "") is False
+        assert _is_junk_figcaption("DAVID BAUDER", "") is True

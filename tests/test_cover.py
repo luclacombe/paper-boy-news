@@ -202,3 +202,66 @@ class TestLoadFont:
         with patch("paper_boy.cover._BUNDLED_FONT", Path("/nonexistent/font.ttf")):
             font = _load_font(24, "Regular")
             assert font is not None  # Got a system font or bitmap fallback
+
+
+class TestCoverTextAndWrapping:
+    def test_clean_text_strips_html_and_unescapes_entities(self):
+        from paper_boy.cover import _clean_text
+
+        raw = "AT&amp;T &amp; <em>Verizon</em>&#8217;s   <b>5G</b> Deal"
+        assert _clean_text(raw) == "AT&T & Verizon\u2019s 5G Deal"
+
+    def test_pixel_wrap_truncates_with_ellipsis_and_respects_max_width(self):
+        from PIL import ImageDraw
+        from paper_boy.cover import _wrap_text_pixels
+
+        img = Image.new("RGB", (600, 900), "white")
+        draw = ImageDraw.Draw(img)
+        font = _load_font(15, "SemiBold")
+        long_title = (
+            "International Climate Summit Reaches Historic Multi-Decade Agreement "
+            "On Grid Modernization And Deep Decarbonization Across Every Major Economy"
+        )
+        max_w = 400
+        lines = _wrap_text_pixels(draw, long_title, font, max_width=max_w, max_lines=2)
+        assert len(lines) == 2
+        assert lines[-1].endswith("\u2026")
+        for line in lines:
+            assert draw.textlength(line, font=font) <= max_w
+
+    def test_html_entities_in_titles_render_cleanly(self):
+        sections = [
+            Section(
+                "World &amp; <b>Tech</b>",
+                "Global &amp; News",
+                [
+                    Article(
+                        title="<i>Breaking</i>: AT&amp;T&#8217;s Big Announcement",
+                        url="https://example.com/1",
+                    )
+                ],
+            )
+        ]
+        cover_bytes = generate_cover("Daily &amp; <b>Weekly</b>", sections, date(2026, 5, 1))
+        img = Image.open(BytesIO(cover_bytes))
+        assert img.format == "JPEG"
+        assert img.size == (COVER_WIDTH, COVER_HEIGHT)
+
+    def test_many_long_headlines_respect_footer_guard(self):
+        """Footer region stays clean even with 15 long multi-line headlines."""
+        sections = [
+            Section(
+                f"Source {i}",
+                f"Category {i % 3}",
+                [
+                    Article(
+                        title=f"Headline {i}: A Very Long Investigative Report Explaining Everything In Great Detail",
+                        url=f"https://example.com/{i}",
+                    )
+                ],
+            )
+            for i in range(15)
+        ]
+        cover_bytes = generate_cover("Morning Digest", sections, date(2026, 5, 1))
+        img = Image.open(BytesIO(cover_bytes))
+        assert img.size == (COVER_WIDTH, COVER_HEIGHT)
