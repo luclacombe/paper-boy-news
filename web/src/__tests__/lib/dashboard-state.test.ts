@@ -1,6 +1,16 @@
 import { describe, it, expect } from "vitest";
-import { getDashboardState } from "@/components/dashboard-client";
-import type { SetupStatus, DeliveryRecord } from "@/types";
+import {
+  getDashboardState,
+  formatEditionDate,
+} from "@/components/dashboard-client";
+import {
+  getDeliveryPastTense,
+  getNextDeliverySentence,
+  getPreBuildSentence,
+  getReadySentence,
+  getEarlyDeliveryDescription,
+} from "@/lib/next-delivery";
+import type { SetupStatus, DeliveryRecord, UserConfig } from "@/types";
 
 const CONFIGURED: SetupStatus = {
   isFirstVisit: false,
@@ -181,5 +191,67 @@ describe("getDashboardState", () => {
     };
     expect(getDashboardState(CONFIGURED, "fetching", false, false, EMPTY_EDITION, 3))
       .toBe("build-in-progress");
+  });
+});
+
+describe("formatEditionDate (Americas timezone off-by-one fix)", () => {
+  it("formats ISO YYYY-MM-DD without shifting backward a day in Americas timezones", () => {
+    // Parsing at local noon (T12:00:00) ensures March 8 stays March 8 even in
+    // UTC-5 (New York), UTC-8 (Los Angeles), and UTC-10 (Honolulu).
+    const formatted = formatEditionDate("2026-03-08", {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+    });
+    expect(formatted).toContain("Mar 8");
+    expect(formatted).toContain("Sun");
+  });
+
+  it("handles long weekday/month/day format", () => {
+    const formatted = formatEditionDate("2026-11-09", {
+      weekday: "long",
+      month: "long",
+      day: "numeric",
+    });
+    expect(formatted).toBe("Monday, November 9");
+  });
+
+  it("returns original string for invalid date strings", () => {
+    expect(
+      formatEditionDate("not-a-date", { month: "short", day: "numeric" })
+    ).toBe("not-a-date");
+  });
+});
+
+describe("next-delivery copy for koreader", () => {
+  const KO_CONFIG: UserConfig = {
+    id: "1",
+    authId: "auth-1",
+    title: "The Morning Paper",
+    language: "en",
+    totalArticleBudget: 7,
+    readingTime: "20 min",
+    includeImages: true,
+    device: "kobo",
+    deliveryMethod: "koreader",
+    googleDriveFolder: "Paper Boy News",
+    recipientEmail: "",
+    deliveryTime: "07:00",
+    timezone: "America/New_York",
+    opdsToken: null,
+    opdsTokenExpiresAt: null,
+    googleTokens: null,
+    onboardingComplete: true,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+
+  it("returns wireless sync copy (never 'download') for koreader", () => {
+    expect(getDeliveryPastTense(KO_CONFIG)).toBe("available via wireless sync");
+    expect(getNextDeliverySentence(KO_CONFIG)).toContain("wireless sync");
+    expect(getPreBuildSentence(KO_CONFIG, true)).toContain("wireless sync");
+    expect(getPreBuildSentence(KO_CONFIG, false)).toContain("wireless sync");
+    expect(getReadySentence(KO_CONFIG)).toContain("wireless sync");
+    expect(getEarlyDeliveryDescription(KO_CONFIG)).toContain("wireless sync");
   });
 });

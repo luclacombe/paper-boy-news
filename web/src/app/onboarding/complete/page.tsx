@@ -47,7 +47,7 @@ export default function OnboardingCompletePage() {
         deliveryMethod: stored.deliveryMethod,
         feeds: stored.feeds,
         title: stored.title || "The Morning Paper",
-        readingTime: stored.readingTime,
+        readingTime: `${parseInt(stored.readingTime, 10) || 15} min`,
         totalArticleBudget: stored.totalArticleBudget,
         includeImages: true,
         deliveryTime: stored.deliveryTime,

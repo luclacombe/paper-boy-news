@@ -3,23 +3,19 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
+import { EditionDate } from "@/components/edition-date";
 
 interface AppMastheadProps {
   newspaperTitle: string;
   userEmail?: string;
+  serverDate?: string;
 }
 
-function formatDate(): string {
-  const now = new Date();
-  return now.toLocaleDateString("en-US", {
-    weekday: "long",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  });
-}
-
-export function AppMasthead({ newspaperTitle, userEmail }: AppMastheadProps) {
+export function AppMasthead({
+  newspaperTitle,
+  userEmail,
+  serverDate = "",
+}: AppMastheadProps) {
   const router = useRouter();
 
   async function handleSignOut() {
@@ -44,7 +40,8 @@ export function AppMasthead({ newspaperTitle, userEmail }: AppMastheadProps) {
             Paper Boy News
           </Link>
           <p className="mt-0.5 font-mono text-[10px] text-caption">
-            &ldquo;{newspaperTitle}&rdquo; &middot; {formatDate()}
+            &ldquo;{newspaperTitle}&rdquo; &middot;{" "}
+            <EditionDate serverDate={serverDate} />
           </p>
           {userEmail && (
             <p className="mt-1 font-body text-[11px] italic text-caption">

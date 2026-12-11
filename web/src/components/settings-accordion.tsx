@@ -70,6 +70,15 @@ export function getSourcesSummary(
   return `${count} source${count !== 1 ? "s" : ""} · ${categoryCount} categor${categoryCount !== 1 ? "ies" : "y"}`;
 }
 
+export function parseReadingTimeMinutes(value: string): number {
+  const parsed = parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 20;
+}
+
+export function formatReadingTimeMinutes(minutes: number): string {
+  return `${minutes} min`;
+}
+
 export function getDeliverySummary(
   device: Device,
   method: DeliveryMethod
@@ -164,7 +173,7 @@ export function SettingsAccordion({
 
   const initPaper: PaperValues = {
     title: config.title,
-    readingTime: Number(config.readingTime) || 15,
+    readingTime: parseReadingTimeMinutes(config.readingTime),
   };
 
   const [deliveryValues, setDeliveryValues] =
@@ -246,7 +255,7 @@ export function SettingsAccordion({
       case "paper":
         return {
           title: paperValues.title,
-          readingTime: String(paperValues.readingTime),
+          readingTime: formatReadingTimeMinutes(paperValues.readingTime),
           totalArticleBudget: readingTimeToArticleBudget(
             paperValues.readingTime
           ),
@@ -276,6 +285,7 @@ export function SettingsAccordion({
     const prevDelivery = { ...deliverySaved };
     const prevSchedule = { ...scheduleSaved };
     const prevPaper = { ...paperSaved };
+    const wasPaperDirtyFromSources = paperDirtyFromSources;
     // For sources: snapshot the entire server-side feed list
     const prevFeeds = feeds.map((f) => ({
       name: f.name,
@@ -288,7 +298,7 @@ export function SettingsAccordion({
         if (section === "sources") {
           await sourcesSaveRef.current?.();
           // Also save paper config if reading time was changed from Sources
-          if (paperDirtyFromSources) {
+          if (wasPaperDirtyFromSources) {
             await updateUserConfig(getFieldsForSection("paper"));
             updateSavedSnapshot("paper");
             setPaperDirtyFromSources(false);
@@ -299,7 +309,14 @@ export function SettingsAccordion({
         }
         router.refresh();
         showSaveToast(`${SECTION_TOAST[section]} updated`, () =>
-          handleUndo(section, prevDelivery, prevSchedule, prevPaper, prevFeeds)
+          handleUndo(
+            section,
+            prevDelivery,
+            prevSchedule,
+            prevPaper,
+            prevFeeds,
+            wasPaperDirtyFromSources
+          )
         );
       } catch {
         toast.error(`Failed to save ${SECTION_TOAST[section].toLowerCase()}`);
@@ -314,12 +331,25 @@ export function SettingsAccordion({
     prevSchedule: ScheduleValues,
     prevPaper: PaperValues,
     prevFeeds: { name: string; url: string; category: string }[],
+    revertPaperFromSources = false,
   ) {
     startSave(async () => {
       try {
         switch (section) {
           case "sources":
             await setFeeds(prevFeeds);
+            if (revertPaperFromSources) {
+              setPaperValues(prevPaper);
+              setPaperSaved(prevPaper);
+              setPaperDirtyFromSources(false);
+              await updateUserConfig({
+                title: prevPaper.title,
+                readingTime: formatReadingTimeMinutes(prevPaper.readingTime),
+                totalArticleBudget: readingTimeToArticleBudget(
+                  prevPaper.readingTime
+                ),
+              });
+            }
             break;
           case "delivery":
             setDeliveryValues(prevDelivery);
@@ -344,7 +374,7 @@ export function SettingsAccordion({
             setPaperSaved(prevPaper);
             await updateUserConfig({
               title: prevPaper.title,
-              readingTime: String(prevPaper.readingTime),
+              readingTime: formatReadingTimeMinutes(prevPaper.readingTime),
               totalArticleBudget: readingTimeToArticleBudget(prevPaper.readingTime),
             });
             break;

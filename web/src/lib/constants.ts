@@ -1,7 +1,119 @@
-import type { Device } from "@/types";
+import type { Device, DeliveryMethod } from "@/types";
 
 /** Flip to `false` to re-enable Google Drive delivery across the app. */
 export const GOOGLE_DRIVE_DISABLED = true;
+
+export function isDeliveryMethodDisabled(method: DeliveryMethod): boolean {
+  return GOOGLE_DRIVE_DISABLED && method === "google_drive";
+}
+
+export interface DeliveryMethodOption {
+  value: DeliveryMethod;
+  label: string;
+  description: string;
+}
+
+export function getDeliveryMethodsForDevice(
+  device: Device | null
+): DeliveryMethodOption[] {
+  switch (device) {
+    case "kobo":
+      return [
+        {
+          value: "koreader",
+          label: "Wireless sync",
+          description:
+            "Auto-download over WiFi via KOReader. Requires one-time setup on your device",
+        },
+        {
+          value: "local",
+          label: "Download",
+          description: "Download EPUB and transfer manually",
+        },
+        {
+          value: "google_drive",
+          label: "Google Drive",
+          description: "Auto-sync via Kobo's built-in Google Drive",
+        },
+      ];
+    case "kindle":
+      return [
+        {
+          value: "email",
+          label: "Send-to-Kindle",
+          description: "Deliver via email to your Kindle",
+        },
+        {
+          value: "local",
+          label: "Download",
+          description: "Download EPUB and transfer via USB",
+        },
+        {
+          value: "koreader",
+          label: "Wireless sync",
+          description:
+            "Auto-download via KOReader. Requires jailbreak and setup",
+        },
+      ];
+    case "remarkable":
+      return [
+        {
+          value: "email",
+          label: "Email",
+          description: "Send EPUB to an email address",
+        },
+        {
+          value: "local",
+          label: "Download",
+          description: "Download EPUB and transfer via USB or app",
+        },
+        {
+          value: "koreader",
+          label: "Wireless sync",
+          description:
+            "Auto-download over WiFi via KOReader. Requires one-time setup on your device",
+        },
+        {
+          value: "google_drive",
+          label: "Google Drive",
+          description: "Sync via Google Drive. Access from your reMarkable's app",
+        },
+      ];
+    default:
+      return [
+        {
+          value: "email",
+          label: "Email",
+          description: "Send EPUB to an email address",
+        },
+        {
+          value: "local",
+          label: "Download",
+          description: "Download EPUB and transfer to your device",
+        },
+        {
+          value: "koreader",
+          label: "Wireless sync",
+          description:
+            "Auto-download over WiFi via KOReader. Requires third-party app setup",
+        },
+        {
+          value: "google_drive",
+          label: "Google Drive",
+          description: "Sync via Google Drive. Access your paper from any device",
+        },
+      ];
+  }
+}
+
+/** First enabled delivery method for a device (never auto-selects a disabled method). */
+export function getDefaultDeliveryMethodForDevice(
+  device: Device | null
+): DeliveryMethod {
+  const methods = getDeliveryMethodsForDevice(device);
+  const firstEnabled = methods.find((m) => !isDeliveryMethodDisabled(m.value));
+  return firstEnabled?.value ?? methods[0]?.value ?? "local";
+}
 
 export const DEVICES: { value: Device; label: string; description: string }[] =
   [

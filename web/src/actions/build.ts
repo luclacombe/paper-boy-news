@@ -91,6 +91,47 @@ export async function getItNow(): Promise<BuildResult> {
     return errorResult("No feeds configured. Add sources first.", editionDate);
   }
 
+  // Empty edition from earlier today — update in-place and dispatch a fresh build
+  if (existing && existing.status === "empty") {
+    await db
+      .update(deliveryHistory)
+      .set({
+        status: "building",
+        errorMessage: null,
+        deliveryMessage: null,
+        deliveryMethod: profile.deliveryMethod,
+        articleCount: 0,
+        sourceCount: 0,
+      })
+      .where(eq(deliveryHistory.id, existing.id));
+
+    try {
+      await dispatchBuild(existing.id);
+    } catch (err) {
+      const errorMsg =
+        err instanceof Error ? err.message : "Failed to start build";
+
+      await db
+        .update(deliveryHistory)
+        .set({ status: "failed", errorMessage: errorMsg })
+        .where(eq(deliveryHistory.id, existing.id));
+
+      return errorResult(errorMsg, editionDate);
+    }
+
+    return {
+      success: true,
+      building: true,
+      editionDate,
+      totalArticles: 0,
+      sections: [],
+      fileSize: "0 KB",
+      fileSizeBytes: 0,
+      epubStoragePath: null,
+      error: null,
+    };
+  }
+
   // Get edition number
   const [editionCount] = await db
     .select({ value: count() })

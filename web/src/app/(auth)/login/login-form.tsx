@@ -83,7 +83,7 @@ export function LoginForm() {
   return (
     <div className="space-y-4">
       {message && (
-        <p className="rounded-sm bg-delivered-green/10 px-4 py-3 text-center font-body text-sm text-delivered-green">
+        <p className="rounded-sm border border-edition-red/20 bg-edition-red/10 px-4 py-3 text-center font-body text-sm text-edition-red">
           {message}
         </p>
       )}
@@ -184,8 +184,8 @@ export function LoginForm() {
           </button>
         </p>
       ) : resetSent ? (
-        <div className="rounded-sm bg-delivered-green/10 px-4 py-3 text-center">
-          <p className="font-body text-sm text-delivered-green">
+        <div className="rounded-sm bg-delivered/10 px-4 py-3 text-center">
+          <p className="font-body text-sm text-delivered">
             Check your email for a password reset link.
           </p>
         </div>

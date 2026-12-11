@@ -8,6 +8,7 @@ import {
   getEditionDate,
   isBeforeEditionCutoff,
   isBeforeDeliveryTime,
+  formatDatelineDate,
 } from "@/lib/edition-date";
 import { DashboardClient } from "@/components/dashboard-client";
 import { AppMasthead } from "@/components/app-masthead";
@@ -39,7 +40,11 @@ export default async function DashboardPage() {
 
   return (
     <>
-      <AppMasthead newspaperTitle={config.title} userEmail={authUser?.email} />
+      <AppMasthead
+        newspaperTitle={config.title}
+        userEmail={authUser?.email}
+        serverDate={formatDatelineDate()}
+      />
       <main className="mx-auto max-w-3xl px-6 py-8">
         <DashboardClient
           config={config}

@@ -22,6 +22,10 @@ interface ScheduleSectionProps {
 
 export function ScheduleSection({ values, onChange }: ScheduleSectionProps) {
   const normalizedTz = normalizeTimezone(values.timezone);
+  const timezoneOptions =
+    normalizedTz && !TIMEZONES.some((tz) => tz.value === normalizedTz)
+      ? [...TIMEZONES, { value: normalizedTz, label: normalizedTz }]
+      : TIMEZONES;
 
   function update(patch: Partial<ScheduleValues>) {
     onChange({ ...values, ...patch });
@@ -60,7 +64,7 @@ export function ScheduleSection({ values, onChange }: ScheduleSectionProps) {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {TIMEZONES.map((tz) => (
+              {timezoneOptions.map((tz) => (
                 <SelectItem key={tz.value} value={tz.value}>
                   {tz.label}
                 </SelectItem>

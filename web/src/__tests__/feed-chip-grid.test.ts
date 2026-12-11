@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { groupByCategory, groupByFrequency } from "@/components/feed-chip-grid";
+import {
+  groupByCategory,
+  groupByFrequency,
+  resolveActiveFilter,
+} from "@/components/feed-chip-grid";
 import type { CatalogCategory, FeedStat } from "@/types";
 
 const categories: CatalogCategory[] = [
@@ -136,5 +140,37 @@ describe("groupByFrequency", () => {
     const groups = groupByFrequency(categories, allHighVolume, null);
     expect(groups).toHaveLength(1);
     expect(groups[0].label).toBe("Several per day");
+  });
+});
+
+describe("resolveActiveFilter (groupMode toggle safety)", () => {
+  it("resets activeFilter to null when groupMode changes so grid never blanks", () => {
+    expect(
+      resolveActiveFilter(
+        { mode: "category", label: "News" },
+        "frequency",
+        ["Several per day", "Daily", "No data"]
+      )
+    ).toBeNull();
+  });
+
+  it("preserves activeFilter when mode matches and label exists", () => {
+    expect(
+      resolveActiveFilter(
+        { mode: "category", label: "News" },
+        "category",
+        ["News", "Tech", "Science"]
+      )
+    ).toBe("News");
+  });
+
+  it("clears stale filter when label no longer exists in available labels", () => {
+    expect(
+      resolveActiveFilter(
+        { mode: "frequency", label: "Weekly or less" },
+        "frequency",
+        ["Several per day", "Daily"]
+      )
+    ).toBeNull();
   });
 });

@@ -25,6 +25,18 @@ interface FeedGroup {
   feeds: (CatalogFeed & { category: string })[];
 }
 
+/** Resolve active filter safely against the current mode's available labels. */
+export function resolveActiveFilter(
+  filterState: { mode: GroupMode; label: string | null },
+  currentMode: GroupMode,
+  availableLabels: string[]
+): string | null {
+  if (filterState.mode !== currentMode || filterState.label === null) {
+    return null;
+  }
+  return availableLabels.includes(filterState.label) ? filterState.label : null;
+}
+
 /** Group feeds by category, optionally filtering to one category. */
 export function groupByCategory(
   categories: CatalogCategory[],
@@ -77,7 +89,10 @@ export function FeedChipGrid({
   groupMode,
   onToggleFeed,
 }: FeedChipGridProps) {
-  const [activeFilter, setActiveFilter] = useState<string | null>(null);
+  const [filterState, setFilterState] = useState<{
+    mode: GroupMode;
+    label: string | null;
+  }>({ mode: groupMode, label: null });
 
   // Filter pill labels
   const filterLabels = useMemo(() => {
@@ -100,6 +115,9 @@ export function FeedChipGrid({
     });
   }, [groupMode, categories, feedStats]);
 
+  // Safely derive active filter so switching groupMode never blanks the grid
+  const activeFilter = resolveActiveFilter(filterState, groupMode, filterLabels);
+
   // Grouped feeds
   const groups = useMemo(() => {
     if (groupMode === "category") {
@@ -116,7 +134,7 @@ export function FeedChipGrid({
       <div className="scrollbar-hide -mx-1 flex gap-1 overflow-x-auto px-1 pb-1">
         <button
           type="button"
-          onClick={() => setActiveFilter(null)}
+          onClick={() => setFilterState({ mode: groupMode, label: null })}
           className={cn(
             "shrink-0 border-b-2 px-2 py-0.5 font-body text-[10px] uppercase tracking-wider transition-colors",
             activeFilter === null
@@ -131,7 +149,10 @@ export function FeedChipGrid({
             key={label}
             type="button"
             onClick={() =>
-              setActiveFilter((prev) => (prev === label ? null : label))
+              setFilterState({
+                mode: groupMode,
+                label: activeFilter === label ? null : label,
+              })
             }
             className={cn(
               "shrink-0 whitespace-nowrap border-b-2 px-2 py-0.5 font-body text-[10px] uppercase tracking-wider transition-colors",

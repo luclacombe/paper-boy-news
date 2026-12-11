@@ -180,4 +180,84 @@ describe("getItNow", () => {
       })
     );
   });
+
+  it("retries an 'empty' edition in-place without inserting a duplicate row", async () => {
+    mockGetAuthUser.mockResolvedValue({ id: "auth-1" });
+    mockGetUserProfile.mockResolvedValue({
+      ...FAKE_PROFILE,
+      deliveryMethod: "web",
+    });
+    mockGetEditionForDate.mockResolvedValue({
+      id: "empty-record-1",
+      status: "empty",
+      articleCount: 0,
+      sourceCount: 3,
+      sections: null,
+      fileSize: "0 KB",
+      fileSizeBytes: 0,
+      epubStoragePath: null,
+    });
+    mockFeedRows.push({
+      id: "f1",
+      userId: "profile-1",
+      name: "Feed 1",
+      url: "https://example.com/rss",
+      category: "News",
+      position: 0,
+    });
+
+    const { getItNow } = await import("@/actions/build");
+    const result = await getItNow();
+
+    expect(result.success).toBe(true);
+    expect(result.building).toBe(true);
+    expect(mockInsertReturning).not.toHaveBeenCalled();
+    expect(mockUpdateSet).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "building",
+        errorMessage: null,
+        deliveryMessage: null,
+        deliveryMethod: "web",
+        articleCount: 0,
+        sourceCount: 0,
+      })
+    );
+    expect(mockDispatchBuild).toHaveBeenCalledWith("empty-record-1");
+  });
+
+  it("marks retried 'empty' record as failed when dispatch throws", async () => {
+    mockGetAuthUser.mockResolvedValue({ id: "auth-1" });
+    mockGetUserProfile.mockResolvedValue(FAKE_PROFILE);
+    mockGetEditionForDate.mockResolvedValue({
+      id: "empty-record-2",
+      status: "empty",
+      articleCount: 0,
+      sourceCount: 2,
+      sections: null,
+      fileSize: "0 KB",
+      fileSizeBytes: 0,
+      epubStoragePath: null,
+    });
+    mockFeedRows.push({
+      id: "f1",
+      userId: "profile-1",
+      name: "Feed 1",
+      url: "https://example.com/rss",
+      category: "News",
+      position: 0,
+    });
+    mockDispatchBuild.mockRejectedValue(new Error("Dispatch failed"));
+
+    const { getItNow } = await import("@/actions/build");
+    const result = await getItNow();
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("Dispatch failed");
+    expect(mockUpdateSet).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        status: "failed",
+        errorMessage: "Dispatch failed",
+      })
+    );
+  });
 });
