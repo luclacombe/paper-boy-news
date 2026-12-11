@@ -1,6 +1,11 @@
 "use client";
 
-import { getFrequencyLabel, formatDailyReadTime } from "@/lib/reading-time";
+import {
+  getFrequencyLabel,
+  formatDailyReadTime,
+  effectiveArticlesPerDay,
+  effectiveDailyReadMin,
+} from "@/lib/reading-time";
 import type { FeedStat, CatalogFeed } from "@/types";
 
 interface FeedBadgesProps {
@@ -13,8 +18,8 @@ export function FeedBadges({ url, statsMap }: FeedBadgesProps) {
   const stat = statsMap[url];
   if (!stat) return null;
 
-  const freq = getFrequencyLabel(stat.articlesPerDay);
-  const time = formatDailyReadTime(stat.dailyReadMin);
+  const freq = getFrequencyLabel(effectiveArticlesPerDay(stat));
+  const time = formatDailyReadTime(effectiveDailyReadMin(stat));
 
   if (!freq && !time) return null;
 

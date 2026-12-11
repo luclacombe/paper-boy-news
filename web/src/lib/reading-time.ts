@@ -22,7 +22,75 @@ export function recommendedSourceRange(
   return [Math.max(1, Math.ceil(budget * 0.5)), Math.min(20, Math.max(2, budget * 2))];
 }
 
-import type { FeedStat } from "@/types";
+import type { FeedStat, FeedHealthStatus } from "@/types";
+
+export interface SourceHealthInfo {
+  status: FeedHealthStatus;
+  isIssue: boolean;
+  label: string | null;
+  tooltip: string | null;
+}
+
+/**
+ * Effective daily article rate for a source, preferring extractable volume
+ * over raw RSS volume and treating broken sources with 0 extractable articles as 0.
+ */
+export function effectiveArticlesPerDay(stat: FeedStat): number {
+  if (stat.extractablePerDay != null) {
+    if (stat.extractablePerDay > 0) return stat.extractablePerDay;
+    if (stat.healthStatus === "broken") return 0;
+  }
+  return stat.articlesPerDay;
+}
+
+/**
+ * Effective daily reading minutes for a source, scaled by extractable rate
+ * when available and 0 when broken with 0 extractable articles.
+ */
+export function effectiveDailyReadMin(stat: FeedStat): number {
+  if (stat.extractablePerDay != null) {
+    if (stat.extractablePerDay > 0) {
+      return stat.estimatedReadMin > 0
+        ? stat.extractablePerDay * stat.estimatedReadMin
+        : stat.dailyReadMin;
+    }
+    if (stat.healthStatus === "broken") {
+      return 0;
+    }
+  }
+  return stat.dailyReadMin;
+}
+
+/** Health badge metadata for feed chips and source notices. */
+export function getSourceHealthInfo(
+  stat: FeedStat | undefined
+): SourceHealthInfo {
+  const status: FeedHealthStatus = stat?.healthStatus ?? "unknown";
+  if (status === "broken") {
+    return {
+      status,
+      isIssue: true,
+      label: "Temporarily unavailable",
+      tooltip:
+        "Temporarily unavailable — we couldn't extract articles from this source recently",
+    };
+  }
+  if (status === "degraded") {
+    return {
+      status,
+      isIssue: true,
+      label: "Having trouble fetching lately",
+      tooltip:
+        "Having trouble fetching lately — fewer articles than usual may appear",
+    };
+  }
+  return {
+    status,
+    isIssue: false,
+    label: null,
+    tooltip: null,
+  };
+}
 
 /** Human-readable publishing frequency label. */
 export function getFrequencyLabel(articlesPerDay: number): string | null {
@@ -40,7 +108,7 @@ export function formatDailyReadTime(dailyReadMin: number): string | null {
   return `~${Math.round(dailyReadMin)} min/day`;
 }
 
-/** Raw sum of dailyReadMin for all selected URLs that have stats. */
+/** Effective sum of daily reading minutes for all selected URLs that have stats. */
 export function totalSourceDailyOutput(
   selectedUrls: Set<string>,
   statsMap: Record<string, FeedStat>
@@ -48,7 +116,7 @@ export function totalSourceDailyOutput(
   let total = 0;
   for (const url of selectedUrls) {
     const stat = statsMap[url];
-    if (stat) total += stat.dailyReadMin;
+    if (stat) total += effectiveDailyReadMin(stat);
   }
   return total;
 }
@@ -74,24 +142,37 @@ export const FREQUENCY_BUCKETS = [
   "No data",
 ] as const;
 
-/** Average per-article reading time across selected sources (for budget heuristics). */
+/**
+ * Average per-article reading time across selected sources, weighted by
+ * effectiveArticlesPerDay so weekly longform sources don't skew daily wire averages.
+ */
 export function avgEstimatedReadMin(
   selectedUrls: Set<string>,
   statsMap: Record<string, FeedStat>
 ): number {
-  let total = 0;
+  let weightedTotal = 0;
+  let totalWeight = 0;
+  let unweightedTotal = 0;
   let count = 0;
+
   for (const url of selectedUrls) {
     const stat = statsMap[url];
     if (stat && stat.estimatedReadMin > 0) {
-      total += stat.estimatedReadMin;
+      const weight = effectiveArticlesPerDay(stat);
+      if (weight > 0) {
+        weightedTotal += stat.estimatedReadMin * weight;
+        totalWeight += weight;
+      }
+      unweightedTotal += stat.estimatedReadMin;
       count++;
     }
   }
-  return count > 0 ? total / count : 3; // default ~3m/article
+
+  if (totalWeight > 0) return weightedTotal / totalWeight;
+  return count > 0 ? unweightedTotal / count : 3; // default ~3m/article
 }
 
-/** Total estimated daily articles across selected sources. */
+/** Total estimated extractable daily articles across selected sources. */
 export function totalDailyArticles(
   selectedUrls: Set<string>,
   statsMap: Record<string, FeedStat>
@@ -99,7 +180,7 @@ export function totalDailyArticles(
   let total = 0;
   for (const url of selectedUrls) {
     const stat = statsMap[url];
-    if (stat) total += stat.articlesPerDay;
+    if (stat) total += effectiveArticlesPerDay(stat);
   }
   return Math.round(total);
 }

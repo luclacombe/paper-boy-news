@@ -134,7 +134,7 @@ def render_delivery_email(
   <tr><td style="padding:0 0 20px;text-align:center;">
     <p style="margin:0;font-size:13px;line-height:1.6;color:{_CAPTION};">
       Manage your sources, schedule, and reading time from your
-      <a href="https://www.paper-boy-news.com/settings" style="color:{_EDITION_RED};text-decoration:underline;">dashboard</a>.
+      <a href="https://www.paper-boy-news.com/settings" style="color:{_EDITION_RED};text-decoration:underline;">settings</a>.
     </p>
   </td></tr>
 

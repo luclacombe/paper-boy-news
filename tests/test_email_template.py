@@ -21,6 +21,10 @@ class TestRenderDeliveryEmail:
         assert "Paper Boy News" in html
         assert "www.paper-boy-news.com" in html
 
+    def test_settings_link_label_matches_url(self):
+        html = render_delivery_email("Test", "March 22, 2026", 5, 3)
+        assert 'paper-boy-news.com/settings" style="color:#8B2500;text-decoration:underline;">settings</a>' in html
+
 
 class TestRenderFailureEmail:
     def test_contains_title_and_date(self):

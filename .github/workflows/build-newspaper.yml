@@ -144,7 +144,7 @@ jobs:
           BUILD_RECORD_ID: ${{ github.event.client_payload.record_id }}
           BUILD_MODE: ${{ env.BUILD_MODE }}
           PYTHONPATH: ${{ github.workspace }}/src:${{ github.workspace }}
-        run: python scripts/build_for_users.py > /dev/null 2>&1
+        run: python scripts/build_for_users.py
 
       - name: Clean up old workflow runs
         if: always()

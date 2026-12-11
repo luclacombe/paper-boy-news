@@ -23,27 +23,40 @@ import os
 import signal
 import sys
 import time
-from datetime import date, datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from urllib.parse import urlparse
 
 import feedparser
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO_ROOT / "src"))
+sys.path.insert(0, str(_REPO_ROOT))
 
 from supabase import create_client
+
+from paper_boy.feeds import FeedObservation
+from scripts.build_for_users import (
+    _make_feed_observation,
+    compute_feed_health,
+    upsert_feed_stats,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
-CATALOG_PATH = Path(__file__).resolve().parent.parent / "web" / "src" / "data" / "feed-catalog.yaml"
-OBSERVATIONS_PATH = Path(__file__).resolve().parent.parent / "audit" / "feed-observations.json"
+CATALOG_PATH = _REPO_ROOT / "web" / "src" / "data" / "feed-catalog.yaml"
+OBSERVATIONS_PATH = _REPO_ROOT / "audit" / "feed-observations.json"
 FEED_TIMEOUT = 30
-READING_WPM = 238
 
 # Domain-specific feeds that don't use standard RSS
-SKIP_DOMAINS = {"bloomberg.com", "reuters.com", "scientificamerican.com", "ft.com", "businessoffashion.com"}
+SKIP_DOMAINS = {
+    "bloomberg.com",
+    "reuters.com",
+    "scientificamerican.com",
+    "ft.com",
+    "businessoffashion.com",
+}
 
 
 def entry_age_hours(entry) -> float | None:
@@ -58,10 +71,8 @@ def entry_age_hours(entry) -> float | None:
         return None
 
 
-def scan_feed(url: str, name: str) -> dict | None:
-    """Fetch a single RSS feed and compute entry-level stats."""
-    from urllib.parse import urlparse
-
+def scan_feed(url: str, name: str) -> FeedObservation | None:
+    """Fetch a single RSS feed and compute entry-level stats as a FeedObservation."""
     domain = urlparse(url).netloc
     if any(skip in domain for skip in SKIP_DOMAINS):
         logger.info("Skipping domain-specific feed: %s (%s)", name, domain)
@@ -74,16 +85,43 @@ def scan_feed(url: str, name: str) -> dict | None:
     signal.alarm(FEED_TIMEOUT)
     try:
         feed = feedparser.parse(url)
-    except TimeoutError:
+    except TimeoutError as e:
         logger.warning("Timeout fetching %s", name)
-        return None
+        return _make_feed_observation(
+            feed_url=url,
+            feed_name=name,
+            total_entries=0,
+            fresh_24h=0,
+            fresh_48h=0,
+            attempted=0,
+            extracted=0,
+            avg_word_count=0.0,
+            median_word_count=0.0,
+            avg_images=0.0,
+            failed=True,
+            error=str(e),
+        )
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old_handler)
 
     if feed.bozo and not feed.entries:
-        logger.warning("Failed to parse %s: %s", name, feed.bozo_exception)
-        return None
+        err = str(getattr(feed, "bozo_exception", "RSS parse error"))
+        logger.warning("Failed to parse %s: %s", name, err)
+        return _make_feed_observation(
+            feed_url=url,
+            feed_name=name,
+            total_entries=0,
+            fresh_24h=0,
+            fresh_48h=0,
+            attempted=0,
+            extracted=0,
+            avg_word_count=0.0,
+            median_word_count=0.0,
+            avg_images=0.0,
+            failed=True,
+            error=err,
+        )
 
     entries = feed.entries[:20]  # Match _FETCH_CAP_PER_FEED
     total = len(entries)
@@ -101,119 +139,36 @@ def scan_feed(url: str, name: str) -> dict | None:
             fresh_24h += 1
             fresh_48h += 1
 
-    # Estimate per-article read time from RSS content length (rough proxy)
-    # Real word counts come from extraction during actual builds
-    avg_word_count = 800.0  # Conservative default for news articles
-    estimated_read_min = avg_word_count / READING_WPM
-    articles_per_day = float(fresh_24h)
-    daily_read_min = articles_per_day * estimated_read_min
-
-    today = date.today().isoformat()
-    history = [{
-        "date": today,
-        "fresh_24h": fresh_24h,
-        "extracted": 0,  # No extraction in seed
-        "avg_words": 0,
-    }]
-
-    return {
-        "url": url,
-        "name": name,
-        "observed_at": datetime.now(ZoneInfo("UTC")).isoformat(),
-        "sample_count": 1,
-        "total_entries": total,
-        "fresh_24h": fresh_24h,
-        "fresh_48h": fresh_48h,
-        "attempted": 0,
-        "extracted": 0,
-        "avg_word_count": 0,
-        "median_word_count": 0,
-        "avg_images": 0,
-        "articles_per_day": round(articles_per_day, 2),
-        "estimated_read_min": round(estimated_read_min, 2),
-        "daily_read_min": round(daily_read_min, 2),
-        "history": history,
-    }
-
-
-def observation_to_row(obs: dict) -> dict:
-    """Convert a FeedObservation dict (from JSON) to a feed_stats upsert row."""
-    today = date.today().isoformat()
-    median_wc = obs.get("median_word_count", 0)
-    estimated_read_min = median_wc / READING_WPM if median_wc > 0 else 0.0
-    articles_per_day = float(obs.get("fresh_24h", 0))
-    daily_read_min = articles_per_day * estimated_read_min
-
-    history = [{
-        "date": today,
-        "fresh_24h": obs.get("fresh_24h", 0),
-        "extracted": obs.get("extracted", 0),
-        "avg_words": obs.get("avg_word_count", 0),
-    }]
-
-    return {
-        "url": obs["feed_url"],
-        "name": obs["feed_name"],
-        "observed_at": datetime.now(ZoneInfo("UTC")).isoformat(),
-        "sample_count": 1,
-        "total_entries": obs.get("total_entries", 0),
-        "fresh_24h": obs.get("fresh_24h", 0),
-        "fresh_48h": obs.get("fresh_48h", 0),
-        "attempted": obs.get("attempted", 0),
-        "extracted": obs.get("extracted", 0),
-        "avg_word_count": obs.get("avg_word_count", 0),
-        "median_word_count": median_wc,
-        "avg_images": obs.get("avg_images", 0),
-        "articles_per_day": round(articles_per_day, 2),
-        "estimated_read_min": round(estimated_read_min, 2),
-        "daily_read_min": round(daily_read_min, 2),
-        "history": history,
-    }
-
-
-def upsert_with_history(sb, row: dict) -> None:
-    """Upsert a row into feed_stats, merging with existing history."""
-    existing = (
-        sb.table("feed_stats")
-        .select("sample_count, history")
-        .eq("url", row["url"])
-        .limit(1)
-        .execute()
+    return _make_feed_observation(
+        feed_url=url,
+        feed_name=name,
+        total_entries=total,
+        fresh_24h=fresh_24h,
+        fresh_48h=fresh_48h,
+        attempted=0,
+        extracted=0,
+        avg_word_count=0.0,
+        median_word_count=0.0,
+        avg_images=0.0,
     )
 
-    if existing.data:
-        old = existing.data[0]
-        row["sample_count"] = old["sample_count"] + 1
-        history = old.get("history") or []
 
-        today_entry = row["history"][0]
-        # Update or append today's entry
-        updated = False
-        for i, h in enumerate(history):
-            if h.get("date") == today_entry["date"]:
-                history[i] = today_entry
-                updated = True
-                break
-        if not updated:
-            history.append(today_entry)
-
-        # Prune > 30 days
-        cutoff = (date.today() - timedelta(days=30)).isoformat()
-        history = [h for h in history if h.get("date", "") >= cutoff]
-
-        row["history"] = history
-
-        # Recompute rolling averages from full history
-        if history:
-            fresh_values = [h.get("fresh_24h", 0) for h in history]
-            row["articles_per_day"] = round(
-                sum(fresh_values) / len(fresh_values), 2
-            )
-            row["daily_read_min"] = round(
-                row["articles_per_day"] * row["estimated_read_min"], 2
-            )
-
-    sb.table("feed_stats").upsert(row, on_conflict="url").execute()
+def observation_from_dict(obs: dict) -> FeedObservation:
+    """Convert a FeedObservation dict (from JSON) into a FeedObservation."""
+    return _make_feed_observation(
+        feed_url=obs["feed_url"],
+        feed_name=obs["feed_name"],
+        total_entries=int(obs.get("total_entries", 0) or 0),
+        fresh_24h=int(obs.get("fresh_24h", 0) or 0),
+        fresh_48h=int(obs.get("fresh_48h", 0) or 0),
+        attempted=int(obs.get("attempted", 0) or 0),
+        extracted=int(obs.get("extracted", 0) or 0),
+        avg_word_count=float(obs.get("avg_word_count", 0.0) or 0.0),
+        median_word_count=float(obs.get("median_word_count", 0.0) or 0.0),
+        avg_images=float(obs.get("avg_images", 0.0) or 0.0),
+        failed=bool(obs.get("failed", False)),
+        error=obs.get("error"),
+    )
 
 
 def run_scan(sb) -> None:
@@ -228,18 +183,24 @@ def run_scan(sb) -> None:
 
     logger.info("Scanning %d catalog feeds...", len(feeds))
 
-    upserted = 0
+    observations: list[FeedObservation] = []
     for url, name in feeds:
-        row = scan_feed(url, name)
-        if row:
-            upsert_with_history(sb, row)
-            logger.info(
-                "  %s: %d entries, %d fresh (24h), ~%.1f min/day",
-                name, row["total_entries"], row["fresh_24h"], row["daily_read_min"],
-            )
-            upserted += 1
+        obs = scan_feed(url, name)
+        if obs is not None:
+            observations.append(obs)
 
-    logger.info("Seeded feed stats for %d/%d feeds", upserted, len(feeds))
+    health_by_url = upsert_feed_stats(sb, observations)
+    for obs in observations:
+        health = health_by_url.get(obs.feed_url, {})
+        logger.info(
+            "  %s: %d entries, %d fresh (24h), status=%s",
+            obs.feed_name,
+            obs.total_entries,
+            obs.fresh_24h,
+            health.get("health_status", "unknown"),
+        )
+
+    logger.info("Seeded feed stats for %d/%d feeds", len(observations), len(feeds))
 
 
 def run_from_build(sb) -> None:
@@ -253,28 +214,30 @@ def run_from_build(sb) -> None:
         sys.exit(1)
 
     with open(OBSERVATIONS_PATH) as f:
-        observations = json.load(f)
+        raw_observations = json.load(f)
 
     logger.info(
         "Loading %d feed observations from %s",
-        len(observations), OBSERVATIONS_PATH,
+        len(raw_observations),
+        OBSERVATIONS_PATH,
     )
 
-    upserted = 0
-    for obs in observations:
-        row = observation_to_row(obs)
-        upsert_with_history(sb, row)
-        logger.info(
-            "  %s: %d extracted, avg %d words, median %d words, ~%.1f min/day",
-            obs["feed_name"],
-            obs.get("extracted", 0),
-            obs.get("avg_word_count", 0),
-            obs.get("median_word_count", 0),
-            row["daily_read_min"],
-        )
-        upserted += 1
+    observations = [observation_from_dict(obs) for obs in raw_observations]
+    health_by_url = upsert_feed_stats(sb, observations)
 
-    logger.info("Pushed feed stats for %d feeds from build data", upserted)
+    for obs in observations:
+        health = health_by_url.get(obs.feed_url, {})
+        logger.info(
+            "  %s: %d/%d extracted, median %.0f words, ~%.1f min/day, status=%s",
+            obs.feed_name,
+            obs.extracted,
+            obs.attempted,
+            obs.median_word_count,
+            health.get("daily_read_min", 0.0),
+            health.get("health_status", "unknown"),
+        )
+
+    logger.info("Pushed feed stats for %d feeds from build data", len(observations))
 
 
 def main():

@@ -13,6 +13,7 @@ import {
   avgEstimatedReadMin,
   totalDailyArticles,
   hasAnyStats,
+  getSourceHealthInfo,
 } from "@/lib/reading-time";
 import { BundleReadTime } from "@/components/feed-badges";
 import { FeedChipGrid } from "@/components/feed-chip-grid";
@@ -459,6 +460,7 @@ export function OnboardingWizard({
               </h3>
               <ul className="divide-y divide-rule-gray/40 border border-rule-gray bg-card">
                 {customFeeds.map((feed) => {
+                  const health = getSourceHealthInfo(feedStats[feed.url]);
                   let domain = feed.url;
                   try {
                     domain = new URL(feed.url).hostname.replace(/^www\./, "");
@@ -472,6 +474,18 @@ export function OnboardingWizard({
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
+                          {health.isIssue && (
+                            <span
+                              title={health.tooltip ?? undefined}
+                              aria-label={health.label ?? undefined}
+                              className={cn(
+                                "h-1.5 w-1.5 shrink-0 rounded-full",
+                                health.status === "broken"
+                                  ? "bg-edition-red"
+                                  : "bg-building"
+                              )}
+                            />
+                          )}
                           <span className="truncate font-headline text-xs font-bold text-ink">
                             {feed.name}
                           </span>

@@ -2,6 +2,12 @@
 
 export type Device = "kobo" | "kindle" | "remarkable" | "other";
 export type DeliveryMethod = "local" | "google_drive" | "email" | "koreader";
+export type FeedHealthStatus =
+  | "healthy"
+  | "quiet"
+  | "degraded"
+  | "broken"
+  | "unknown";
 
 // === User Config (mirrors user_profiles table) ===
 
@@ -164,6 +170,11 @@ export interface FeedStat {
   articlesPerDay: number;
   estimatedReadMin: number;
   dailyReadMin: number;
+  extractablePerDay?: number | null;
+  extractionRate?: number | null;
+  consecutiveZeroDays?: number;
+  healthStatus?: FeedHealthStatus;
+  lastError?: string | null;
 }
 
 // === API Types (Next.js API route responses) ===

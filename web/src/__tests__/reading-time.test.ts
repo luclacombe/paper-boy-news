@@ -6,6 +6,10 @@ import {
   formatDailyReadTime,
   totalSourceDailyOutput,
   totalDailyArticles,
+  avgEstimatedReadMin,
+  effectiveArticlesPerDay,
+  effectiveDailyReadMin,
+  getSourceHealthInfo,
   hasAnyStats,
   getFrequencyBucket,
   formatChipReadTime,
@@ -205,5 +209,122 @@ describe("formatChipReadTime", () => {
     expect(formatChipReadTime(1)).toBe("1m");
     expect(formatChipReadTime(3.4)).toBe("3m");
     expect(formatChipReadTime(15)).toBe("15m");
+  });
+});
+
+// ── Health-aware stats & weighted averages ──
+
+describe("effectiveArticlesPerDay & effectiveDailyReadMin", () => {
+  it("prefers extractablePerDay when positive", () => {
+    const stat = makeStat({
+      articlesPerDay: 12,
+      extractablePerDay: 3.5,
+      estimatedReadMin: 4,
+      dailyReadMin: 48,
+    });
+    expect(effectiveArticlesPerDay(stat)).toBe(3.5);
+    expect(effectiveDailyReadMin(stat)).toBe(14);
+  });
+
+  it("returns 0 when extractablePerDay is 0 and healthStatus is broken", () => {
+    const stat = makeStat({
+      articlesPerDay: 8,
+      extractablePerDay: 0,
+      healthStatus: "broken",
+      dailyReadMin: 20,
+    });
+    expect(effectiveArticlesPerDay(stat)).toBe(0);
+    expect(effectiveDailyReadMin(stat)).toBe(0);
+  });
+
+  it("falls back to articlesPerDay when extractablePerDay is null or quiet", () => {
+    expect(
+      effectiveArticlesPerDay(
+        makeStat({ articlesPerDay: 2, extractablePerDay: null })
+      )
+    ).toBe(2);
+    expect(
+      effectiveArticlesPerDay(
+        makeStat({
+          articlesPerDay: 0.3,
+          extractablePerDay: 0,
+          healthStatus: "quiet",
+        })
+      )
+    ).toBe(0.3);
+  });
+});
+
+describe("avgEstimatedReadMin (weighted by effectiveArticlesPerDay)", () => {
+  it("weights daily wires heavily over weekly longform sources", () => {
+    const stats = {
+      "https://wire.com/feed": makeStat({
+        url: "https://wire.com/feed",
+        articlesPerDay: 10,
+        extractablePerDay: 10,
+        estimatedReadMin: 2,
+      }),
+      "https://longform.com/feed": makeStat({
+        url: "https://longform.com/feed",
+        articlesPerDay: 0.2,
+        extractablePerDay: 0.2,
+        estimatedReadMin: 20,
+      }),
+    };
+    const avg = avgEstimatedReadMin(
+      new Set(["https://wire.com/feed", "https://longform.com/feed"]),
+      stats
+    );
+    // (10*2 + 0.2*20) / 10.2 = 24 / 10.2 ≈ 2.35 (vs naive unweighted 11!)
+    expect(avg).toBeCloseTo(24 / 10.2, 4);
+  });
+
+  it("falls back to unweighted average when total weight is 0", () => {
+    const stats = {
+      "https://a.com/feed": makeStat({
+        url: "https://a.com/feed",
+        articlesPerDay: 0,
+        extractablePerDay: 0,
+        healthStatus: "broken",
+        estimatedReadMin: 4,
+      }),
+      "https://b.com/feed": makeStat({
+        url: "https://b.com/feed",
+        articlesPerDay: 0,
+        extractablePerDay: 0,
+        healthStatus: "broken",
+        estimatedReadMin: 6,
+      }),
+    };
+    expect(
+      avgEstimatedReadMin(
+        new Set(["https://a.com/feed", "https://b.com/feed"]),
+        stats
+      )
+    ).toBe(5);
+  });
+});
+
+describe("getSourceHealthInfo", () => {
+  it("flags broken sources with red issue label", () => {
+    const info = getSourceHealthInfo(makeStat({ healthStatus: "broken" }));
+    expect(info.isIssue).toBe(true);
+    expect(info.status).toBe("broken");
+    expect(info.label).toBe("Temporarily unavailable");
+    expect(info.tooltip).toContain("Temporarily unavailable");
+  });
+
+  it("flags degraded sources with amber issue label", () => {
+    const info = getSourceHealthInfo(makeStat({ healthStatus: "degraded" }));
+    expect(info.isIssue).toBe(true);
+    expect(info.status).toBe("degraded");
+    expect(info.label).toBe("Having trouble fetching lately");
+  });
+
+  it("returns isIssue=false for healthy, quiet, unknown, and undefined", () => {
+    expect(getSourceHealthInfo(makeStat({ healthStatus: "healthy" })).isIssue).toBe(false);
+    expect(getSourceHealthInfo(makeStat({ healthStatus: "quiet" })).isIssue).toBe(false);
+    expect(getSourceHealthInfo(makeStat({ healthStatus: "unknown" })).isIssue).toBe(false);
+    expect(getSourceHealthInfo(undefined).isIssue).toBe(false);
   });
 });
