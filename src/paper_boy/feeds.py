@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+import email.utils
 import gzip
 import html as _html_mod
 import http.client
@@ -14,6 +15,7 @@ import signal
 import time
 import http.cookiejar
 import urllib.request
+from datetime import datetime, timezone
 
 # Some servers (e.g. Business of Fashion) send >100 response headers,
 # exceeding Python's default _MAXHEADERS=100 and crashing http.client.
@@ -181,17 +183,73 @@ def _entry_age_hours(entry) -> float | None:
 
 @dataclass
 class _FeedEntryInfo:
-    """Raw entry counts from RSS parsing (pre-extraction)."""
+    """Raw entry counts from RSS/API parsing (pre-extraction)."""
     total_entries: int = 0
     fresh_24h: int = 0
     fresh_48h: int = 0
     attempted: int = 0
+    failed: bool = False
+    error: str | None = None
 
 _feed_entry_info: dict[str, _FeedEntryInfo] = {}
 
 
 def _reset_feed_entry_info() -> None:
     _feed_entry_info.clear()
+
+
+def _parse_date_timestamp(value) -> float | None:
+    """Parse a Unix timestamp, ISO 8601 string, or RFC 2822 string to epoch seconds."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    # Try ISO 8601 (handles trailing Z, timezone offsets, and naive UTC like WP date_gmt or YYYY-MM-DD)
+    try:
+        cleaned = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (ValueError, TypeError):
+        pass
+    # Try RFC 2822
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _count_fresh_from_timestamps(timestamps: list[float | None]) -> tuple[int, int]:
+    """Return (fresh_24h, fresh_48h) counts from a list of epoch timestamps."""
+    now = time.time()
+    fresh_24h = 0
+    fresh_48h = 0
+    for ts in timestamps:
+        if ts is None:
+            continue
+        age_hours = (now - ts) / 3600.0
+        if age_hours <= 24.0:
+            fresh_24h += 1
+        if age_hours <= 48.0:
+            fresh_48h += 1
+    return fresh_24h, fresh_48h
+
+
+def _is_stale_timestamp(ts: float | None, max_age_days: float) -> bool:
+    """Return True if an epoch timestamp is older than max_age_days."""
+    if ts is None:
+        return False
+    return ((time.time() - ts) / 86400.0) > max_age_days
 
 
 @dataclass
@@ -210,6 +268,8 @@ class FeedObservation:
     avg_word_count: float     # mean word count of extracted articles
     median_word_count: float  # median word count
     avg_images: float         # mean images per extracted article
+    failed: bool = False
+    error: str | None = None
 
 _feed_observations: list[FeedObservation] = []
 
@@ -228,11 +288,16 @@ def _compute_observation(feed_url: str, feed_name: str,
     """Compute a FeedObservation from a Section and its entry info."""
     info = _feed_entry_info.get(feed_url)
     if info is None:
-        # Domain-specific handlers (Bloomberg, Reuters, etc.) don't store
-        # entry info — estimate from extracted articles since their APIs
-        # typically return only fresh, extractable content.
+        # Compute real freshness from parsed article dates rather than fabricating
         n = len(section.articles)
-        info = _FeedEntryInfo(total_entries=n, fresh_24h=n, fresh_48h=n, attempted=n)
+        timestamps = [_parse_date_timestamp(a.date) for a in section.articles]
+        fresh_24h, fresh_48h = _count_fresh_from_timestamps(timestamps)
+        info = _FeedEntryInfo(
+            total_entries=n,
+            fresh_24h=fresh_24h,
+            fresh_48h=fresh_48h,
+            attempted=n,
+        )
     articles = section.articles
     word_counts = [
         a.word_count if a.word_count > 0 else _count_words(a.html_content)
@@ -264,6 +329,8 @@ def _compute_observation(feed_url: str, feed_name: str,
         avg_word_count=round(avg_wc, 1),
         median_word_count=round(median_wc, 1),
         avg_images=round(avg_img, 1),
+        failed=info.failed,
+        error=info.error,
     )
 
 
@@ -388,6 +455,27 @@ _PAPERBOY_USER_AGENT = (
     "Mozilla/5.0 (compatible; PaperBoyNews/1.0; +https://www.paper-boy-news.com)"
 )
 
+# Domains whose RSS feeds already carry full clean article HTML — use RSS
+# content directly when >= 200 clean words and not truncated.
+_RSS_FIRST_DOMAINS = {
+    "politico.com",
+    "axios.com",
+    "dpreview.com",
+    "semafor.com",
+    "carbonbrief.org",
+    "19thnews.org",
+}
+
+# Sentinel for intentionally skipped entries (excluded/deduped/non-article)
+# so they NEVER increment consecutive_failures or attempted.
+_SKIPPED = object()
+
+# Truncation markers at the end of RSS excerpts
+_RSS_TRUNCATION_RE = re.compile(
+    r"(?:read\s+more|continue\s+reading|\[\.\.\.\]|\[\u2026\]|\.\.\.|\u2026)\s*\.?\s*$",
+    re.IGNORECASE,
+)
+
 # --- Extraction fallback pipeline ---
 
 # Minimum word count to consider an extraction successful (not truncated/paywalled)
@@ -456,8 +544,18 @@ _WAPO_HEADERS = {
 # Pagination link detection (e.g. Ars Technica /2/, /3/)
 _PAGINATION_LINK_RE = re.compile(r'href="([^"]*?/(\d+)/)"')
 
-# URL path segments indicating non-article pages (video, podcasts, live streams)
-_SKIP_URL_SEGMENTS = ("/video/", "/program/", "/podcasts/", "/live/")
+# URL path segments indicating non-article pages (video, podcasts, live streams, promos)
+_SKIP_URL_SEGMENTS = (
+    "/video/",
+    "/videos/",
+    "/program/",
+    "/podcast/",
+    "/podcasts/",
+    "/live/",
+    "/sounds/",
+    "/coupons/",
+    "/sponsored/",
+)
 
 # Title prefixes indicating premium/subscriber-only content.
 # Entries with these prefixes are skipped before extraction (saves time and
@@ -466,10 +564,13 @@ _PREMIUM_TITLE_PREFIXES = ("STAT+:",)
 
 
 _SKIP_TITLE_PATTERNS = [
-    re.compile(r"\bcorrection\b", re.IGNORECASE),  # Nature corrections
+    re.compile(r"^(?:author\s+|publisher\s+)?correction\s*:", re.IGNORECASE),  # Corrections
     re.compile(r"\berrat(?:um|a)\b", re.IGNORECASE),  # Nature errata
     re.compile(r"\bgreen\s+deals?\s*:", re.IGNORECASE),  # Electrek affiliate roundups
     re.compile(r"^webinar\b", re.IGNORECASE),  # NASA webinar invites
+    re.compile(r"\bpromo\s+codes?\b", re.IGNORECASE),  # Affiliate promo code roundups
+    re.compile(r"\bcoupon\s*(?:codes?)?\s*:", re.IGNORECASE),  # Coupon listings
+    re.compile(r"\btrivia\b", re.IGNORECASE),  # Quiz/trivia pages
 ]
 
 
@@ -519,8 +620,15 @@ _ALL_HEADINGS_RE = re.compile(
 
 # HTML normalization patterns
 _HTML_BODY_WRAPPER_RE = re.compile(r"</?(?:html|body)\b[^>]*>", re.IGNORECASE)
-_EMPTY_TAG_RE = re.compile(r"<(p|div|span)\b[^>]*>\s*</\1>", re.IGNORECASE)
-_INLINE_STYLE_RE = re.compile(r'\s+style="[^"]*"', re.IGNORECASE)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_EMPTY_TAG_RE = re.compile(
+    r"<(p|div|span|b|i|strong|em)\b[^>]*>(?:[\s\xa0]|&nbsp;|&#160;)*</\1>",
+    re.IGNORECASE,
+)
+_INLINE_STYLE_RE = re.compile(
+    r"""\s+style\s*=\s*(?:"[^"]*"|'[^']*')""",
+    re.IGNORECASE,
+)
 _CAPTION_ARTIFACT_RE = re.compile(
     r"(hide\s+caption|toggle\s+caption|enlarge\s+this\s+image)",
     re.IGNORECASE,
@@ -577,10 +685,12 @@ def _flatten_nested_figures(html: str) -> str:
 # Applied sequentially — order matters (e.g. body wrapper must be first).
 _NORMALIZE_RULES: list[tuple[re.Pattern, str]] = [
     (_HTML_BODY_WRAPPER_RE, ""),        # Strip <html>/<body> wrappers (must be first)
+    (_HTML_COMMENT_RE, ""),             # Strip HTML comments
     (_ZERO_WIDTH_RE, ""),               # Strip zero-width Unicode chars
     (_SELF_CLOSING_BLOCK_RE, ""),       # Remove self-closing <p/>, <div/>, <span/>
-    (_EMPTY_TAG_RE, ""),                # Remove empty tags
-    (_INLINE_STYLE_RE, ""),             # Strip inline styles
+    (_EMPTY_TAG_RE, ""),                # Remove empty tags (including &nbsp;-only, <b> </b>, <i> </i>)
+    (_EMPTY_TAG_RE, ""),                # Second pass for nested empty tags like <p><b>&nbsp;</b></p>
+    (_INLINE_STYLE_RE, ""),             # Strip double- and single-quoted inline styles
     (_CAPTION_ARTIFACT_RE, ""),         # Remove NPR caption artifacts
     (_CMS_ALT_FIGCAPTION_RE, ""),      # Remove "Image may contain" figcaptions
     (_TEI_ROW_OPEN_RE, r"<tr\1>"),     # Convert TEI <row> → <tr>
@@ -606,6 +716,16 @@ _NORMALIZE_RULES: list[tuple[re.Pattern, str]] = [
         re.IGNORECASE | re.DOTALL,
     ), ""),
 ]
+
+
+def _clean_author(author: str | None) -> str | None:
+    """Normalize author name: unescape HTML, collapse whitespace, strip 'By ' prefix."""
+    if not author:
+        return None
+    cleaned = " ".join(_html_mod.unescape(author).split())
+    if cleaned.lower().startswith("by "):
+        cleaned = cleaned[3:].strip()
+    return cleaned or None
 
 
 # --- Dataclasses ---
@@ -642,11 +762,17 @@ class Section:
 # --- Public API ---
 
 
-def fetch_feeds(config: Config, cache: ContentCache | None = None) -> list[Section]:
+def fetch_feeds(
+    config: Config,
+    cache: ContentCache | None = None,
+    exclude_urls: set[str] | None = None,
+) -> list[Section]:
     """Fetch all configured feeds and extract article content.
 
     Feed observations (pre-budget stats) are collected as a side effect
-    and can be retrieved via get_feed_observations() after this call.
+    for EVERY configured feed (including unexpected exceptions, with
+    failed=True and error set) and can be retrieved via
+    get_feed_observations() after this call.
     """
     _reset_domain_failures()
     _reset_feed_entry_info()
@@ -655,9 +781,31 @@ def fetch_feeds(config: Config, cache: ContentCache | None = None) -> list[Secti
     sections = []
     for feed_cfg in config.feeds:
         try:
-            section = _fetch_single_feed(feed_cfg, config, cache=cache, seen_urls=seen_urls)
-        except Exception:
+            section = _fetch_single_feed(
+                feed_cfg,
+                config,
+                cache=cache,
+                seen_urls=seen_urls,
+                exclude_urls=exclude_urls,
+            )
+        except Exception as exc:
             logger.exception("Unexpected error fetching %s — skipping", feed_cfg.name)
+            _feed_observations.append(
+                FeedObservation(
+                    feed_url=feed_cfg.url,
+                    feed_name=feed_cfg.name,
+                    total_entries=0,
+                    fresh_24h=0,
+                    fresh_48h=0,
+                    attempted=0,
+                    extracted=0,
+                    avg_word_count=0.0,
+                    median_word_count=0.0,
+                    avg_images=0.0,
+                    failed=True,
+                    error=str(exc),
+                )
+            )
             continue
         if section.articles:
             sections.append(section)
@@ -730,14 +878,14 @@ def apply_reading_time_budget(
     """Trim sections to fit within a reading time budget (in minutes).
 
     Two-phase algorithm:
-    - Phase 1: 1 article per source, scarce sources first (fewer available
-      articles = higher priority). This ensures weekly sources always appear.
-    - Phase 2: fill remaining time, still scarce-first. Sources with fewer
-      available articles get filled before high-volume daily sources.
-
-    Uses word count / WORDS_PER_MINUTE to estimate per-article reading time.
-    The budget is a soft target — overshoot up to _OVERSHOOT_CAP is allowed
-    so the last article isn't awkwardly cut.
+    - Phase 1: 1 article per source, scarce sources first. Un-statted feeds
+      normalize to a moderate 1.5/day default (breaking ties by article count)
+      so prolific un-statted feeds don't outrank statted moderate feeds.
+      Protects against a single longform piece consuming the entire edition
+      when other sources haven't been represented yet.
+    - Phase 2: fill remaining time, scarce-first, scanning all unselected
+      articles in each section to find one that fits within the +5 min
+      overshoot cap instead of stalling on one long article.
     """
     if not sections or target_minutes <= 0:
         return sections
@@ -748,58 +896,125 @@ def apply_reading_time_budget(
     if total_minutes <= target_minutes:
         return sections
 
-    allocations = [0] * len(sections)
-    used_minutes = 0.0
+    _OVERSHOOT_CAP = 5.0  # minutes
+    single_cap = max(target_minutes * 0.6, 8.0)
 
-    # Phase 1: guarantee 1 article per source, scarce sources first.
-    # Weekly sources (2-3 articles) get placed before daily sources (15+)
-    # so they aren't squeezed out if phase 1 hits the budget.
-    # When articles_per_day is available (from feed_stats), use it for more
-    # accurate scarcity ranking. Otherwise approximate from article count.
+    # Order sources by scarcity: known articles_per_day, or 1.5 default for
+    # un-statted feeds (with article count breaking ties among un-statted feeds).
     scarce_order = sorted(
         range(len(sections)),
         key=lambda i: (
             sections[i].articles_per_day
             if sections[i].articles_per_day > 0
-            else len(sections[i].articles) / 20.0  # normalize to ~daily rate
+            else 1.5,
+            len(sections[i].articles),
         ),
     )
 
-    for i in scarce_order:
-        if not sections[i].articles:
-            continue
-        t = _article_read_minutes(sections[i].articles[0])
-        used_minutes += t
-        allocations[i] = 1
+    non_empty = [i for i in scarce_order if sections[i].articles]
+    if not non_empty:
+        return []
+
+    selected_indices: list[list[int]] = [[] for _ in sections]
+    selected_sets: list[set[int]] = [set() for _ in sections]
+    used_minutes = 0.0
+
+    # Phase 1: guarantee 1 article per source with longform protection
+    num_sources = len(non_empty)
+    for i in non_empty:
         if used_minutes >= target_minutes:
             break
+        arts = sections[i].articles
+        first_t = _article_read_minutes(arts[0])
+        has_unserved_others = any(
+            not selected_indices[j] for j in non_empty if j != i
+        )
 
-    # Phase 2: fill remaining time, scarce sources first.
-    # In each pass, iterate sources ordered by available article count
-    # (ascending) — weekly/low-frequency sources get filled up before
-    # daily-high sources since their content won't be back for days.
-    # Skip articles that would overshoot by more than 5 minutes.
-    _OVERSHOOT_CAP = 5.0  # minutes
+        chosen_idx: int | None = None
+        if num_sources > 1 and has_unserved_others and (
+            first_t > single_cap or used_minutes + first_t > target_minutes
+        ):
+            # Look for the first shorter article in this section that fits
+            for idx, art in enumerate(arts):
+                t = _article_read_minutes(art)
+                if t <= single_cap and used_minutes + t <= target_minutes:
+                    chosen_idx = idx
+                    break
+            if chosen_idx is None:
+                # Fall back to the shortest article in this section if it fits
+                min_idx = min(
+                    range(len(arts)),
+                    key=lambda idx: _article_read_minutes(arts[idx]),
+                )
+                min_t = _article_read_minutes(arts[min_idx])
+                if min_t > target_minutes:
+                    # Single article exceeds the entire budget — defer to Phase 2
+                    continue
+                if used_minutes + min_t <= target_minutes:
+                    chosen_idx = min_idx
+                else:
+                    # Defer so shorter-article sources later in scarce_order can fit
+                    continue
+        else:
+            if used_minutes + first_t <= target_minutes or (
+                used_minutes == 0.0 and num_sources == 1
+            ):
+                chosen_idx = 0
+            else:
+                # Try a shorter article in this section before deferring to Phase 2
+                for idx, art in enumerate(arts):
+                    t = _article_read_minutes(art)
+                    if used_minutes + t <= target_minutes:
+                        chosen_idx = idx
+                        break
+                if chosen_idx is None:
+                    continue
+
+        selected_indices[i].append(chosen_idx)
+        selected_sets[i].add(chosen_idx)
+        used_minutes += _article_read_minutes(arts[chosen_idx])
+
+    # Phase 2: fill remaining time, scarce-first, smart-scanning unselected articles
     changed = True
     while used_minutes < target_minutes and changed:
         changed = False
-        for i in scarce_order:
+        for i in non_empty:
             if used_minutes >= target_minutes:
                 break
-            if allocations[i] < len(sections[i].articles):
-                next_idx = allocations[i]
-                t = _article_read_minutes(sections[i].articles[next_idx])
-                if used_minutes + t > target_minutes + _OVERSHOOT_CAP:
-                    continue  # too long — try other sources
-                allocations[i] += 1
-                used_minutes += t
-                changed = True
+            arts = sections[i].articles
+            for idx in range(len(arts)):
+                if idx in selected_sets[i]:
+                    continue
+                t = _article_read_minutes(arts[idx])
+                if used_minutes + t <= target_minutes + _OVERSHOOT_CAP:
+                    selected_indices[i].append(idx)
+                    selected_sets[i].add(idx)
+                    used_minutes += t
+                    changed = True
+                    break
 
-    # Apply allocations — drop sections with 0 articles
+    # Safety net: if every single article across all sources exceeded the budget,
+    # include the single shortest article (scarce-first tiebreak) so edition isn't empty.
+    if used_minutes == 0.0:
+        best_sec = non_empty[0]
+        best_idx = 0
+        best_t = float("inf")
+        for i in non_empty:
+            for idx, art in enumerate(sections[i].articles):
+                t = _article_read_minutes(art)
+                if t < best_t:
+                    best_t = t
+                    best_sec = i
+                    best_idx = idx
+        selected_indices[best_sec].append(best_idx)
+
+    # Apply selections preserving original article order within each section
     result = []
     for i, section in enumerate(sections):
-        if allocations[i] > 0:
-            section.articles = section.articles[: allocations[i]]
+        if selected_indices[i]:
+            section.articles = [
+                section.articles[idx] for idx in sorted(selected_indices[i])
+            ]
             result.append(section)
     return result
 
@@ -811,22 +1026,146 @@ _FEED_FETCH_TIMEOUT = 30  # seconds
 _FETCH_CAP_PER_FEED = 20  # safety net — actual trimming done by apply_article_budget()
 
 
-def _fetch_single_feed(
-    feed_cfg: FeedConfig, config: Config, cache: ContentCache | None = None,
+def _check_entry_skip(
+    entry,
     seen_urls: set[str] | None = None,
+    exclude_urls: set[str] | None = None,
+) -> object | None:
+    """Return _SKIPPED if a feed entry should be intentionally skipped.
+
+    Intentionally skipped entries (excluded URLs, cross-feed duplicates,
+    non-article URLs/titles, PDFs, YouTube) must NEVER increment
+    consecutive_failures or attempted counts.
+    """
+    url = entry.get("link", "")
+    title = entry.get("title", "Untitled")
+
+    if not url or not is_safe_url(url):
+        return _SKIPPED
+
+    if exclude_urls is not None and url in exclude_urls:
+        logger.debug("Skipping excluded URL: %s", url)
+        return _SKIPPED
+
+    if seen_urls is not None and url in seen_urls:
+        logger.debug("Skipping duplicate URL: %s", url)
+        return _SKIPPED
+
+    if _should_skip_url(url):
+        logger.debug("Skipping non-article URL pattern: %s", url)
+        return _SKIPPED
+
+    if _should_skip_title(title):
+        logger.debug("Skipping non-journalism title: %s", title)
+        return _SKIPPED
+
+    if any(seg in url for seg in _SKIP_URL_SEGMENTS):
+        logger.debug("Skipping non-article URL: %s", url)
+        return _SKIPPED
+
+    parsed_url = urlparse(url)
+    if parsed_url.path.lower().endswith(".pdf"):
+        logger.debug("Skipping PDF URL: %s", url)
+        return _SKIPPED
+
+    if parsed_url.netloc and (
+        "youtube.com" in parsed_url.netloc or "youtu.be" in parsed_url.netloc
+    ):
+        logger.debug("Skipping YouTube URL: %s", url)
+        return _SKIPPED
+
+    return None
+
+
+def _is_truncated_rss(html: str) -> bool:
+    """Return True if RSS HTML ends with a truncation marker (e.g. 'Read more', '...')."""
+    if not html:
+        return True
+    text = _html_mod.unescape(re.sub(r"<[^>]+>", " ", html)).strip()
+    if not text:
+        return True
+    return bool(_RSS_TRUNCATION_RE.search(text))
+
+
+def _get_rich_rss_content(entry, min_words: int = 200) -> str | None:
+    """Return RSS entry HTML if it has >= min_words clean words and is not truncated."""
+    rss_html = _get_feed_content(entry)
+    if not rss_html:
+        return None
+    cleaned = strip_trailing_junk(strip_junk(rss_html))
+    if not cleaned:
+        return None
+    clean_wc = _count_words(cleaned)
+    if clean_wc < min_words:
+        return None
+    # Short RSS bodies (<400 words) ending in "Read more" / "..." are likely teasers;
+    # long full-text RSS articles (>=400 words) may legitimately end in an ellipsis or widget.
+    if clean_wc < 400 and _is_truncated_rss(cleaned):
+        return None
+    return rss_html
+
+
+def _finalize_article_html(html: str, title: str, url: str = "") -> str:
+    """Shared HTML cleanup and content-filtering pipeline for ALL extraction paths.
+
+    Converts TEI <graphic> tags to <img> FIRST (before any lxml DOM pass),
+    then normalizes HTML, strips duplicate titles, downgrades body <h1>s,
+    deduplicates consecutive paragraphs, and runs the full filters.py chain.
+    """
+    if not html:
+        return ""
+    html = _convert_graphics_to_imgs(html)
+    html = _normalize_html(html)
+    html = _strip_duplicate_title(html, title)
+    html = _downgrade_body_headings(html)
+    html = _dedup_consecutive_paragraphs(html)
+    html = strip_junk(html)
+    html = strip_lede_dupe(html)
+    html = strip_sciencedaily_metadata(html)
+    html = strip_bbc_related(html)
+    html = strip_section_junk(html)
+    html = strip_trailing_junk(html)
+    return html.strip()
+
+
+def _fetch_single_feed(
+    feed_cfg: FeedConfig,
+    config: Config,
+    cache: ContentCache | None = None,
+    seen_urls: set[str] | None = None,
+    exclude_urls: set[str] | None = None,
 ) -> Section:
-    """Fetch a single RSS feed and extract articles."""
+    """Fetch a single RSS or API feed and extract articles."""
+    # Dedicated API handlers
+    if "content.core.api.espn.com" in feed_cfg.url:
+        return _fetch_espn_feed(
+            feed_cfg, config, cache=cache, seen_urls=seen_urls, exclude_urls=exclude_urls
+        )
+    if "/wp-json/wp/v2/posts" in feed_cfg.url:
+        return _fetch_wp_json_feed(
+            feed_cfg, config, cache=cache, seen_urls=seen_urls, exclude_urls=exclude_urls
+        )
     # Bloomberg and Reuters use mobile APIs instead of RSS
     if "bloomberg.com" in urlparse(feed_cfg.url).netloc:
-        return _fetch_bloomberg_feed(feed_cfg, config, cache=cache, seen_urls=seen_urls)
+        return _fetch_bloomberg_feed(
+            feed_cfg, config, cache=cache, seen_urls=seen_urls, exclude_urls=exclude_urls
+        )
     if "reuters.com" in urlparse(feed_cfg.url).netloc:
-        return _fetch_reuters_feed(feed_cfg, config, cache=cache, seen_urls=seen_urls)
+        return _fetch_reuters_feed(
+            feed_cfg, config, cache=cache, seen_urls=seen_urls, exclude_urls=exclude_urls
+        )
     if "scientificamerican.com" in urlparse(feed_cfg.url).netloc:
-        return _fetch_sciam_feed(feed_cfg, config, cache=cache, seen_urls=seen_urls)
+        return _fetch_sciam_feed(
+            feed_cfg, config, cache=cache, seen_urls=seen_urls, exclude_urls=exclude_urls
+        )
     if "ft.com" in urlparse(feed_cfg.url).netloc:
-        return _extract_ft_articles(feed_cfg, config, cache=cache, seen_urls=seen_urls)
+        return _extract_ft_articles(
+            feed_cfg, config, cache=cache, seen_urls=seen_urls, exclude_urls=exclude_urls
+        )
     if "businessoffashion.com" in urlparse(feed_cfg.url).netloc:
-        return _fetch_bof_feed(feed_cfg, config, cache=cache, seen_urls=seen_urls)
+        return _fetch_bof_feed(
+            feed_cfg, config, cache=cache, seen_urls=seen_urls, exclude_urls=exclude_urls
+        )
 
     section = Section(
         name=feed_cfg.name,
@@ -836,6 +1175,9 @@ def _fetch_single_feed(
 
     if not is_safe_url(feed_cfg.url):
         logger.warning("Blocked unsafe feed URL: %s", feed_cfg.url)
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+            failed=True, error=f"Blocked unsafe feed URL: {feed_cfg.url}"
+        )
         return section
 
     # Check cache for parsed feed entries
@@ -850,8 +1192,9 @@ def _fetch_single_feed(
         signal.alarm(_FEED_FETCH_TIMEOUT)
         try:
             feed = feedparser.parse(feed_cfg.url)
-        except TimeoutError:
+        except TimeoutError as exc:
             logger.warning("Feed fetch timed out: %s", feed_cfg.name)
+            _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(failed=True, error=str(exc))
             return section
         finally:
             signal.alarm(0)
@@ -859,6 +1202,9 @@ def _fetch_single_feed(
 
         if feed.bozo and not feed.entries:
             logger.error("Failed to parse feed %s: %s", feed_cfg.name, feed.bozo_exception)
+            _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+                failed=True, error=str(feed.bozo_exception)
+            )
             return section
 
         # Cache the full entries list so users with higher limits still benefit
@@ -913,8 +1259,23 @@ def _fetch_single_feed(
         if _is_premium_title(entry_title):
             logger.debug("Skipping premium entry: %s", entry_title)
             continue
+        # Intentional skips NEVER increment consecutive_failures or attempted
+        if (
+            _check_entry_skip(entry, seen_urls=seen_urls, exclude_urls=exclude_urls)
+            is _SKIPPED
+        ):
+            continue
+
+        article = _extract_article(
+            entry,
+            config,
+            cache=cache,
+            seen_urls=seen_urls,
+            exclude_urls=exclude_urls,
+        )
+        if article is _SKIPPED:
+            continue
         attempted += 1
-        article = _extract_article(entry, config, cache=cache, seen_urls=seen_urls)
         if article:
             section.articles.append(article)
             consecutive_failures = 0
@@ -940,48 +1301,27 @@ def _fetch_single_feed(
 
 
 def _extract_article(
-    entry, config: Config, cache: ContentCache | None = None,
+    entry,
+    config: Config,
+    cache: ContentCache | None = None,
     seen_urls: set[str] | None = None,
+    exclude_urls: set[str] | None = None,
 ) -> Article | None:
     """Extract full article content from a feed entry."""
+    if (
+        _check_entry_skip(entry, seen_urls=seen_urls, exclude_urls=exclude_urls)
+        is _SKIPPED
+    ):
+        return None
+
     url = entry.get("link", "")
     title = entry.get("title", "Untitled")
 
-    if not url or not is_safe_url(url):
-        return None
-
-    # Cross-feed URL deduplication
+    # Record URL for cross-feed deduplication
     if seen_urls is not None:
-        if url in seen_urls:
-            logger.debug("Skipping duplicate URL: %s", url)
-            return None
         seen_urls.add(url)
 
-    # Skip non-article URL patterns (Nature papers, ProPublica tools)
-    if _should_skip_url(url):
-        logger.debug("Skipping non-article URL pattern: %s", url)
-        return None
-
-    # Skip non-journalism titles (corrections, errata, affiliate roundups)
-    if _should_skip_title(title):
-        logger.debug("Skipping non-journalism title: %s", title)
-        return None
-
-    # Skip non-article pages (video, podcasts, live streams, PDFs, YouTube)
-    if any(seg in url for seg in _SKIP_URL_SEGMENTS):
-        logger.debug("Skipping non-article URL: %s", url)
-        return None
-
     parsed_url = urlparse(url)
-    if parsed_url.path.lower().endswith(".pdf"):
-        logger.debug("Skipping PDF URL: %s", url)
-        return None
-
-    if parsed_url.netloc and (
-        "youtube.com" in parsed_url.netloc or "youtu.be" in parsed_url.netloc
-    ):
-        logger.debug("Skipping YouTube URL: %s", url)
-        return None
 
     # HN self-posts link to the comments page — use feed content directly
     if "news.ycombinator.com/item" in url:
@@ -992,8 +1332,7 @@ def _extract_article(
         author = entry.get("author")
         if not author and entry.get("authors"):
             author = entry["authors"][0].get("name")
-        if author and author.startswith("By "):
-            author = author[3:]
+        author = _clean_author(author)
         date_str = entry.get("published") or entry.get("updated")
         return Article(
             title=title, url=url, author=author, date=date_str,
@@ -1003,20 +1342,39 @@ def _extract_article(
 
     include_images = config.newspaper.include_images
 
-    # Check cache for previously extracted article HTML
-    if cache:
-        found, cached_html = cache.get_article(url, include_images)
-        if found:
-            html_content = cached_html
+    # Smart RSS-First fast path for domains with full clean RSS HTML
+    html_content: str | None = None
+    domain_lower = parsed_url.netloc.lower()
+    if any(d in domain_lower for d in _RSS_FIRST_DOMAINS):
+        rich_rss = _get_rich_rss_content(entry, min_words=200)
+        if rich_rss:
+            logger.debug("Using RSS-first fast path for %s", url)
+            html_content = rich_rss
+
+    # Otherwise extract via multi-strategy pipeline (with optional S1 rich RSS fallback)
+    if html_content is None:
+        rich_rss_fallback = _get_rich_rss_content(entry, min_words=250)
+        if cache:
+            found, cached_html = cache.get_article(url, include_images)
+            if found:
+                html_content = cached_html
+            else:
+                if rich_rss_fallback:
+                    html_content = _extract_article_content(
+                        url, include_images, rss_fallback_html=rich_rss_fallback
+                    )
+                else:
+                    html_content = _extract_article_content(url, include_images)
+                cache.set_article(url, include_images, html_content)
         else:
-            html_content = _extract_article_content(url, include_images)
-            cache.set_article(url, include_images, html_content)
-    else:
-        html_content = _extract_article_content(url, include_images)
+            if rich_rss_fallback:
+                html_content = _extract_article_content(
+                    url, include_images, rss_fallback_html=rich_rss_fallback
+                )
+            else:
+                html_content = _extract_article_content(url, include_images)
 
     # Fall back to RSS feed content if extraction fails or is too short.
-    # Some sites (e.g. Modern Farmer) return minimal page content but have
-    # full articles in their RSS feed (common with WordPress full-content feeds).
     if not html_content or _count_words(html_content) < MIN_ARTICLE_WORDS:
         rss_content = _get_feed_content(entry)
         if rss_content and _count_words(rss_content) >= MIN_ARTICLE_WORDS:
@@ -1026,21 +1384,9 @@ def _extract_article(
         logger.debug("Skipping article with no content: %s", title)
         return None
 
-    # Strip duplicate title heading from extracted content
-    # (epub.py adds its own <h1> from Article.title)
-    html_content = _strip_duplicate_title(html_content, title)
+    # Shared normalization, heading cleanup, and content-filtering pipeline
+    html_content = _finalize_article_html(html_content, title, url)
 
-    # Downgrade any remaining <h1> to <h2> — epub.py adds its own <h1>
-    html_content = _downgrade_body_headings(html_content)
-    html_content = _dedup_consecutive_paragraphs(html_content)
-
-    # Content filtering pipeline
-    html_content = strip_junk(html_content)
-    html_content = strip_lede_dupe(html_content)
-    html_content = strip_sciencedaily_metadata(html_content)
-    html_content = strip_bbc_related(html_content)
-    html_content = strip_section_junk(html_content)
-    html_content = strip_trailing_junk(html_content)
     if detect_paywall(html_content, url):
         logger.debug("Paywall detected, skipping: %s", title)
         return None
@@ -1063,13 +1409,11 @@ def _extract_article(
         # Figcaption dedup runs after image processing (which creates <figure>/<figcaption>)
         html_content = strip_figcaption_paragraph_dupe(html_content)
 
-    # Extract author
+    # Extract and normalize author
     author = entry.get("author")
     if not author and entry.get("authors"):
         author = entry["authors"][0].get("name")
-    # Strip "By " prefix from RSS dc:creator (e.g., Inside Climate News)
-    if author and author.startswith("By "):
-        author = author[3:]
+    author = _clean_author(author)
 
     # Extract date
     date = entry.get("published") or entry.get("updated")
@@ -1094,44 +1438,45 @@ def _count_words(html: str) -> int:
 def _has_paywall_markers(html: str, url: str) -> bool:
     """Check if extracted HTML is paywall teaser text.
 
-    Runs strip_junk first to remove promotional CTAs that might cause false
-    positives (e.g. Nature's "Enjoying our latest content?" nag), then checks
-    for actual paywall phrases. Used inside _extract_article_content() to
-    prevent paywall teasers from short-circuiting the fallback chain.
+    Runs strip_junk and strip_section_junk first to remove promotional CTAs
+    and footer newsletter blocks that might cause false positives, then checks
+    for actual paywall phrases.
     """
     cleaned = strip_junk(html)
+    cleaned = strip_section_junk(cleaned)
     return detect_paywall(cleaned, url)
 
 
-def _extract_article_content(url: str, include_images: bool) -> str | None:
+def _extract_article_content(
+    url: str,
+    include_images: bool,
+    rss_fallback_html: str | None = None,
+) -> str | None:
     """Multi-strategy article extraction with fallback for paywalled content.
 
-    Note: Bloomberg and Reuters are handled at the feed level (_fetch_bloomberg_feed,
-    _fetch_reuters_feed) and never reach this function.
+    Note: ESPN, WP REST, Bloomberg, Reuters, SciAm, FT, and BoF are handled
+    at the feed level.
 
     Strategy chain:
-    0. Domain-specific: Project Syndicate → archive.today (registration wall)
-    1. Standard trafilatura (default UA)
+    0. Domain-specific: WaPo, Googlebot-only, Project Syndicate
+    1. Standard trafilatura (default UA); if S1 returns None and rich RSS
+       fallback (>= 250 clean non-truncated words) is available, return it
+       immediately without burning S1.5–S4.
     1.5. Re-fetch with browser UA (bypasses interstitials)
     2. Re-fetch with bot UA → trafilatura
     3. JSON-LD structured data from bot-fetched page
     4. Archive.today proxy (for soft-paywalled sites)
-    Returns the first result with >= MIN_ARTICLE_WORDS, or the best short
-    result, or None.
     """
     domain = urlparse(url).netloc
 
     # Strategy 0a: Washington Post — Googlebot UA + __NEXT_DATA__ JSON.
-    # Standard extraction fails (trafilatura hangs, paywall blocks content).
-    # Technique from Calibre's wash_post.recipe by unkn0wn.
     if "washingtonpost.com" in domain:
         if "/interactive/" in url:
             logger.debug("Skipping WaPo interactive page: %s", url)
             return None
         return _extract_wapo_article(url, include_images)
 
-    # Strategy 0b: Googlebot-only domains — sites that 403 all UAs except
-    # Googlebot (e.g. Smithsonian Magazine).
+    # Strategy 0b: Googlebot-only domains (e.g. Smithsonian Magazine).
     if any(d in domain for d in _GOOGLEBOT_DOMAINS):
         page = _fetch_page(url, _GOOGLEBOT_USER_AGENT)
         if page:
@@ -1143,14 +1488,9 @@ def _extract_article_content(url: str, include_images: bool) -> str | None:
                 return _normalize_html(result)
         return None
 
-    # Strategy 0c: Project Syndicate — registration wall, go straight to
-    # archive.today.  Technique from Calibre's project_syndicate.recipe by
-    # unkn0wn.  Normal strategies only return the teaser paragraph (~50 words).
+    # Strategy 0c: Project Syndicate — registration wall, go straight to archive.today.
     if "project-syndicate.org" in domain:
         return _extract_via_archive(url, include_images)
-
-    # FT is now handled by _extract_ft_articles() feed-level handler
-    # (Playwright headless Chromium to solve Cloudflare JS challenge)
 
     # Check domain strategy hints — skip S1 for domains where it always fails
     hint_start = 0
@@ -1172,19 +1512,23 @@ def _extract_article_content(url: str, include_images: bool) -> str | None:
                     if extra:
                         result = result + "\n" + extra
                         logger.debug("Appended paginated content for %s", url)
-                    # Recover images from the raw page we already fetched
                     if include_images:
                         result = _recover_images_from_html(result, raw_page, url)
             elif include_images and not _HAS_IMAGE_RE.search(result):
-                # No images in S1 result — fetch raw HTML for recovery
                 s1_page = _fetch_page(url, _BROWSER_USER_AGENT)
                 if s1_page:
                     result = _recover_images_from_html(result, s1_page, url)
             return _normalize_html(result)
         logger.debug("Paywall detected in S1 result, trying fallbacks: %s", url)
+    elif result is None and hint_start < 2 and rss_fallback_html:
+        # S1 failed completely (e.g. 403), and the RSS feed already carries a full
+        # clean article (>= 250 clean words, non-truncated) — use it immediately
+        # instead of burning S1.5/S2/S3/S4.
+        logger.debug("S1 returned None; using rich RSS fallback for %s", url)
+        return _normalize_html(rss_fallback_html)
 
-    # Strategy 1.5: Re-fetch with browser UA (bypasses interstitials like
-    # Nature's idp.nature.com cookie-setting redirect chain)
+    # Strategy 1.5: Re-fetch with browser UA (bypasses interstitials like Nature's idp)
+    s15_was_paywall = False
     if hint_start < 3:
         browser_page = _fetch_page(url, _BROWSER_USER_AGENT)
         if browser_page:
@@ -1197,26 +1541,13 @@ def _extract_article_content(url: str, include_images: bool) -> str | None:
                             browser_result, browser_page, url
                         )
                     return _normalize_html(browser_result)
+                s15_was_paywall = True
                 logger.debug("Paywall detected in S1.5 result, trying fallbacks: %s", url)
 
-    # Strategies 1 and 1.5 both failed — record domain failure for adaptive
-    # skipping of the more expensive strategies 2-4.  Recording here (after
-    # 1.5) instead of after strategy 1 alone prevents sites like Nature
-    # (where trafilatura's own fetcher fails but our _fetch_page succeeds)
-    # from being prematurely domain-blocked.
-    #
     # Only record a domain failure when extraction truly failed (no content
-    # or too few words).  If S1/S1.5 returned paywalled content, the site IS
-    # accessible — it just needs a different UA (e.g. bot/outbrain for FT).
-    # Recording paywall hits as domain failures would block S2, which is
-    # exactly the strategy that works for paywalled sites.
-    #
-    # Also skip recording when a domain hint skipped S1/S1.5 entirely —
-    # the strategies weren't attempted, so there's no real failure to record.
-    # Without this guard, hint_start>=2 causes result=None → domain blocked
-    # after 2 articles → S2 (which works) is never reached (FT regression).
-    s1_was_paywall = result and _count_words(result) >= MIN_ARTICLE_WORDS
-    if not s1_was_paywall and hint_start < 2:
+    # or too few words) — NOT when S1 or S1.5 returned a paywall teaser.
+    s1_was_paywall = bool(result and _count_words(result) >= MIN_ARTICLE_WORDS)
+    if not (s1_was_paywall or s15_was_paywall) and hint_start < 2:
         _record_domain_failure(url)
 
     # If this domain has failed repeatedly, skip the expensive fallback chain
@@ -1355,9 +1686,353 @@ def _resolve_bloomberg_section(section_name: str) -> str | None:
     return None
 
 
-def _fetch_bloomberg_feed(
-    feed_cfg: FeedConfig, config: Config, cache: ContentCache | None = None,
+def _fetch_json_api(url: str, timeout: int = 15) -> dict | list:
+    """Fetch a public JSON API endpoint with Paper Boy's honest User-Agent."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _PAPERBOY_USER_AGENT,
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        if resp.headers and resp.headers.get("Content-Encoding") == "gzip":
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8"))
+
+
+def _fetch_espn_feed(
+    feed_cfg: FeedConfig,
+    config: Config,
+    cache: ContentCache | None = None,
     seen_urls: set[str] | None = None,
+    exclude_urls: set[str] | None = None,
+) -> Section:
+    """Fetch free sports articles from ESPN's public Core API.
+
+    Cleanly skips ESPN+ premium items (item.get('premium') is True) and items
+    without full story bodies. Integrates with ContentCache and populates real
+    _feed_entry_info stats.
+    """
+    section = Section(
+        name=feed_cfg.name,
+        category=feed_cfg.category,
+        articles_per_day=feed_cfg.articles_per_day,
+    )
+
+    if not is_safe_url(feed_cfg.url):
+        logger.warning("Blocked unsafe ESPN API URL: %s", feed_cfg.url)
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+            failed=True, error=f"Blocked unsafe URL: {feed_cfg.url}"
+        )
+        return section
+
+    cached_items = cache.get_feed(feed_cfg.url) if cache else None
+    if cached_items is not None:
+        headlines = cached_items
+    else:
+        try:
+            data = _fetch_json_api(feed_cfg.url, timeout=15)
+        except Exception as exc:
+            logger.warning("ESPN Core API fetch failed for %s: %s", feed_cfg.name, exc)
+            _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(failed=True, error=str(exc))
+            return section
+        headlines = data.get("headlines", []) if isinstance(data, dict) else []
+        if cache is not None:
+            cache.set_feed(feed_cfg.url, headlines)
+
+    items = headlines[:_FETCH_CAP_PER_FEED]
+    include_images = config.newspaper.include_images
+    max_age = _freshness_window_days(feed_cfg)
+
+    fresh_timestamps: list[float | None] = []
+    attempted = 0
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        # Cleanly skip ESPN+ paywalled items and items without full story HTML
+        if item.get("premium") is True:
+            continue
+        story_html = item.get("story")
+        if not story_html or not isinstance(story_html, str) or not story_html.strip():
+            continue
+
+        title = _html_mod.unescape(item.get("headline") or "").strip() or "Untitled"
+        url = (
+            item.get("links", {}).get("web", {}).get("href", "")
+            if isinstance(item.get("links"), dict)
+            else ""
+        )
+        if not url or not is_safe_url(url):
+            continue
+        if _should_skip_url(url) or _should_skip_title(title):
+            continue
+        if any(seg in url for seg in _SKIP_URL_SEGMENTS):
+            continue
+
+        published = item.get("published")
+        pub_ts = _parse_date_timestamp(published)
+        fresh_timestamps.append(pub_ts)
+
+        if _is_stale_timestamp(pub_ts, max_age):
+            continue
+        if exclude_urls is not None and url in exclude_urls:
+            logger.debug("Skipping excluded ESPN URL: %s", url)
+            continue
+        if seen_urls is not None:
+            if url in seen_urls:
+                logger.debug("Skipping duplicate ESPN URL: %s", url)
+                continue
+            seen_urls.add(url)
+
+        attempted += 1
+
+        # Prepend lead image if body doesn't already contain images
+        body_html = story_html
+        if include_images and not _HAS_IMAGE_RE.search(body_html):
+            lead_img = None
+            for img_obj in item.get("images") or []:
+                if not isinstance(img_obj, dict) or not img_obj.get("url"):
+                    continue
+                if img_obj.get("caption") or img_obj.get("alt"):
+                    lead_img = img_obj
+                    break
+                if lead_img is None:
+                    lead_img = img_obj
+            if lead_img:
+                img_url = _html_mod.escape(lead_img["url"], quote=True)
+                alt_txt = _html_mod.escape(lead_img.get("alt") or "", quote=True)
+                cap_txt = lead_img.get("caption") or ""
+                title_attr = (
+                    f' title="{_html_mod.escape(cap_txt, quote=True)}"'
+                    if cap_txt
+                    else ""
+                )
+                body_html = (
+                    f'<figure><img src="{img_url}" alt="{alt_txt}"{title_attr}/></figure>\n'
+                    + body_html
+                )
+
+        html_content = _finalize_article_html(body_html, title, url)
+        if not html_content:
+            continue
+        if detect_paywall(html_content, url) or check_quality(html_content):
+            continue
+
+        word_count = _count_words(html_content)
+        if word_count > MAX_ARTICLE_WORDS:
+            continue
+
+        images: list[ArticleImage] = []
+        if include_images and html_content:
+            html_content, images = _process_article_images(
+                html_content, config, cache=cache, article_url=url
+            )
+            html_content = strip_figcaption_paragraph_dupe(html_content)
+
+        author = _clean_author(item.get("byline"))
+        section.articles.append(
+            Article(
+                title=title,
+                url=url,
+                author=author,
+                date=published,
+                html_content=html_content,
+                images=images,
+                word_count=word_count,
+            )
+        )
+
+    fresh_24h, fresh_48h = _count_fresh_from_timestamps(fresh_timestamps)
+    _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+        total_entries=len(items),
+        fresh_24h=fresh_24h,
+        fresh_48h=fresh_48h,
+        attempted=attempted,
+    )
+    return section
+
+
+def _fetch_wp_json_feed(
+    feed_cfg: FeedConfig,
+    config: Config,
+    cache: ContentCache | None = None,
+    seen_urls: set[str] | None = None,
+    exclude_urls: set[str] | None = None,
+) -> Section:
+    """Fetch articles from any WordPress REST API (/wp-json/wp/v2/posts) endpoint.
+
+    Supports _embed for author and wp:featuredmedia resolution. Used for
+    Inside Climate News, The Hill, and any future WordPress REST source.
+    """
+    section = Section(
+        name=feed_cfg.name,
+        category=feed_cfg.category,
+        articles_per_day=feed_cfg.articles_per_day,
+    )
+
+    if not is_safe_url(feed_cfg.url):
+        logger.warning("Blocked unsafe WP JSON URL: %s", feed_cfg.url)
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+            failed=True, error=f"Blocked unsafe URL: {feed_cfg.url}"
+        )
+        return section
+
+    cached_posts = cache.get_feed(feed_cfg.url) if cache else None
+    if cached_posts is not None:
+        posts_raw = cached_posts
+    else:
+        try:
+            data = _fetch_json_api(feed_cfg.url, timeout=15)
+        except Exception as exc:
+            logger.warning("WP REST API fetch failed for %s: %s", feed_cfg.name, exc)
+            _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(failed=True, error=str(exc))
+            return section
+        posts_raw = data if isinstance(data, list) else []
+        if cache is not None:
+            cache.set_feed(feed_cfg.url, posts_raw)
+
+    posts = posts_raw[:_FETCH_CAP_PER_FEED]
+    include_images = config.newspaper.include_images
+    max_age = _freshness_window_days(feed_cfg)
+
+    fresh_timestamps: list[float | None] = []
+    attempted = 0
+
+    for post in posts:
+        if not isinstance(post, dict):
+            continue
+
+        raw_title = (
+            post.get("title", {}).get("rendered", "")
+            if isinstance(post.get("title"), dict)
+            else ""
+        )
+        title = _html_mod.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip() or "Untitled"
+        url = post.get("link", "")
+
+        if not url or not is_safe_url(url):
+            continue
+        if _should_skip_url(url) or _should_skip_title(title) or _is_premium_title(title):
+            continue
+        if any(seg in url for seg in _SKIP_URL_SEGMENTS):
+            continue
+
+        date_gmt = post.get("date_gmt") or post.get("date")
+        pub_ts = _parse_date_timestamp(date_gmt)
+        fresh_timestamps.append(pub_ts)
+
+        if _is_stale_timestamp(pub_ts, max_age):
+            continue
+        if exclude_urls is not None and url in exclude_urls:
+            logger.debug("Skipping excluded WP URL: %s", url)
+            continue
+        if seen_urls is not None:
+            if url in seen_urls:
+                logger.debug("Skipping duplicate WP URL: %s", url)
+                continue
+            seen_urls.add(url)
+
+        body_html = (
+            post.get("content", {}).get("rendered", "")
+            if isinstance(post.get("content"), dict)
+            else ""
+        )
+        if not body_html or not body_html.strip():
+            continue
+
+        attempted += 1
+
+        embedded = post.get("_embedded") if isinstance(post.get("_embedded"), dict) else {}
+
+        # Extract author from _embedded.author[0].name
+        author = None
+        emb_authors = embedded.get("author")
+        if isinstance(emb_authors, list) and emb_authors and isinstance(emb_authors[0], dict):
+            author = _clean_author(emb_authors[0].get("name"))
+
+        # Prepend featured media if not already present in body
+        if include_images:
+            media_list = embedded.get("wp:featuredmedia")
+            if isinstance(media_list, list) and media_list and isinstance(media_list[0], dict):
+                media = media_list[0]
+                source_url = media.get("source_url", "")
+                if source_url and source_url not in body_html:
+                    alt_text = media.get("alt_text") or ""
+                    cap_raw = (
+                        media.get("caption", {}).get("rendered", "")
+                        if isinstance(media.get("caption"), dict)
+                        else ""
+                    )
+                    cap_text = _html_mod.unescape(
+                        re.sub(r"<[^>]+>", "", cap_raw)
+                    ).strip()
+                    esc_url = _html_mod.escape(source_url, quote=True)
+                    esc_alt = _html_mod.escape(alt_text, quote=True)
+                    title_attr = (
+                        f' title="{_html_mod.escape(cap_text, quote=True)}"'
+                        if cap_text
+                        else ""
+                    )
+                    body_html = (
+                        f'<figure><img src="{esc_url}" alt="{esc_alt}"{title_attr}/></figure>\n'
+                        + body_html
+                    )
+
+        html_content = _finalize_article_html(body_html, title, url)
+        if not html_content:
+            continue
+        if detect_paywall(html_content, url) or check_quality(html_content):
+            continue
+
+        word_count = _count_words(html_content)
+        if word_count > MAX_ARTICLE_WORDS:
+            continue
+
+        images: list[ArticleImage] = []
+        if include_images and html_content:
+            html_content, images = _process_article_images(
+                html_content, config, cache=cache, article_url=url
+            )
+            html_content = strip_figcaption_paragraph_dupe(html_content)
+
+        date_iso = (
+            f"{date_gmt}Z"
+            if isinstance(date_gmt, str) and "T" in date_gmt and not date_gmt.endswith("Z") and "+" not in date_gmt
+            else date_gmt
+        )
+
+        section.articles.append(
+            Article(
+                title=title,
+                url=url,
+                author=author,
+                date=date_iso,
+                html_content=html_content,
+                images=images,
+                word_count=word_count,
+            )
+        )
+
+    fresh_24h, fresh_48h = _count_fresh_from_timestamps(fresh_timestamps)
+    _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+        total_entries=len(posts),
+        fresh_24h=fresh_24h,
+        fresh_48h=fresh_48h,
+        attempted=attempted,
+    )
+    return section
+
+
+def _fetch_bloomberg_feed(
+    feed_cfg: FeedConfig,
+    config: Config,
+    cache: ContentCache | None = None,
+    seen_urls: set[str] | None = None,
+    exclude_urls: set[str] | None = None,
 ) -> Section:
     """Fetch articles from Bloomberg via the mobile app API.
 
@@ -1380,19 +2055,31 @@ def _fetch_bloomberg_feed(
 
     if not stories:
         logger.warning("Bloomberg API returned no stories for %s", feed_cfg.name)
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(total_entries=0)
         return section
 
     include_images = config.newspaper.include_images
     seen_ids: set[str] = set()
+    capped = stories[:_FETCH_CAP_PER_FEED]
+    timestamps: list[float | None] = []
+    attempted = 0
 
-    for story in stories[:_FETCH_CAP_PER_FEED]:
+    for story in capped:
         story_id = story.get("internalID") or story.get("id", "")
         if not story_id or story_id in seen_ids:
             continue
         seen_ids.add(story_id)
 
+        pub_ts = _parse_date_timestamp(story.get("published"))
+        timestamps.append(pub_ts)
+
         # Build a canonical URL for cache keying and display
         long_url = story.get("longURL", f"https://www.bloomberg.com/news/articles/{story_id}")
+        title = story.get("title", "Untitled")
+
+        if exclude_urls is not None and long_url in exclude_urls:
+            logger.debug("Skipping excluded Bloomberg URL: %s", long_url)
+            continue
 
         # Cross-feed URL dedup
         if seen_urls is not None:
@@ -1401,17 +2088,24 @@ def _fetch_bloomberg_feed(
                 continue
             seen_urls.add(long_url)
 
-        # Check cache
+        attempted += 1
+
+        # Check cache (stores pre-image HTML)
         byline = story.get("byline")
         if cache:
             found, cached_html = cache.get_article(long_url, include_images)
             if found:
                 html_content = cached_html
+                meta = cache.get_article_meta(long_url)
+                if not byline and meta:
+                    byline = meta.get("author")
             else:
                 html_content, api_byline = _extract_bloomberg_article(story_id)
                 if not byline:
                     byline = api_byline
                 cache.set_article(long_url, include_images, html_content)
+                if byline:
+                    cache.set_article_meta(long_url, {"author": byline})
         else:
             html_content, api_byline = _extract_bloomberg_article(story_id)
             if not byline:
@@ -1420,8 +2114,13 @@ def _fetch_bloomberg_feed(
         if not html_content:
             continue
 
-        # Normalize HTML
-        html_content = _normalize_html(html_content)
+        html_content = _finalize_article_html(html_content, title, long_url)
+        if not html_content or detect_paywall(html_content, long_url) or check_quality(html_content):
+            continue
+
+        word_count = _count_words(html_content)
+        if word_count > MAX_ARTICLE_WORDS:
+            continue
 
         # Process images if requested
         images: list[ArticleImage] = []
@@ -1432,24 +2131,32 @@ def _fetch_bloomberg_feed(
             html_content = strip_figcaption_paragraph_dupe(html_content)
 
         article = Article(
-            title=story.get("title", "Untitled"),
+            title=title,
             url=long_url,
-            author=byline,
-            date=None,  # published is a unix timestamp; set below
+            author=_clean_author(byline),
+            date=None,
             html_content=html_content,
             images=images,
+            word_count=word_count,
         )
 
         # Convert unix timestamp to RFC 2822 date string
         published = story.get("published")
         if published:
-            from email.utils import formatdate
             try:
-                article.date = formatdate(int(published), usegmt=True)
+                article.date = email.utils.formatdate(int(published), usegmt=True)
             except (ValueError, TypeError):
                 pass
 
         section.articles.append(article)
+
+    fresh_24h, fresh_48h = _count_fresh_from_timestamps(timestamps)
+    _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+        total_entries=len(capped),
+        fresh_24h=fresh_24h,
+        fresh_48h=fresh_48h,
+        attempted=attempted,
+    )
 
     return section
 
@@ -1544,8 +2251,11 @@ def _fetch_reuters_api(path: str) -> dict | list | None:
 
 
 def _fetch_reuters_feed(
-    feed_cfg: FeedConfig, config: Config, cache: ContentCache | None = None,
+    feed_cfg: FeedConfig,
+    config: Config,
+    cache: ContentCache | None = None,
     seen_urls: set[str] | None = None,
+    exclude_urls: set[str] | None = None,
 ) -> Section:
     """Fetch articles from Reuters via the mobile app API.
 
@@ -1565,6 +2275,7 @@ def _fetch_reuters_feed(
     data = _fetch_reuters_api(sec_path)
     if not data:
         logger.warning("Reuters API returned no data for %s", feed_cfg.name)
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(total_entries=0)
         return section
 
     # Extract stories from the section listing
@@ -1575,14 +2286,26 @@ def _fetch_reuters_feed(
             for story in item.get("data", {}).get("stories", []):
                 stories.append(story)
 
+    capped = stories[:_FETCH_CAP_PER_FEED]
     local_seen: set[str] = set()
-    for story in stories[:_FETCH_CAP_PER_FEED]:
+    timestamps: list[float | None] = []
+    attempted = 0
+    include_images = config.newspaper.include_images
+
+    for story in capped:
         story_url = story.get("url", "")
         if not story_url or story_url in local_seen:
             continue
         local_seen.add(story_url)
 
+        timestamps.append(_parse_date_timestamp(story.get("display_time") or story.get("published_time")))
+
         full_url = _REUTERS_BASE + story_url
+        title = story.get("title", "Untitled")
+
+        if exclude_urls is not None and full_url in exclude_urls:
+            logger.debug("Skipping excluded Reuters URL: %s", full_url)
+            continue
 
         # Cross-feed URL dedup
         if seen_urls is not None:
@@ -1591,8 +2314,9 @@ def _fetch_reuters_feed(
                 continue
             seen_urls.add(full_url)
 
-        # Check cache
-        include_images = config.newspaper.include_images
+        attempted += 1
+
+        # Check cache (stores pre-image HTML)
         if cache:
             found, cached_html = cache.get_article(full_url, include_images)
             if found:
@@ -1606,8 +2330,13 @@ def _fetch_reuters_feed(
         if not html_content:
             continue
 
-        # Content dedup (Reuters lede pattern: <em>Summary</em> <p>Summary</p>)
-        html_content = strip_lede_dupe(html_content)
+        html_content = _finalize_article_html(html_content, title, full_url)
+        if not html_content or detect_paywall(html_content, full_url) or check_quality(html_content):
+            continue
+
+        word_count = _count_words(html_content)
+        if word_count > MAX_ARTICLE_WORDS:
+            continue
 
         # Process images if requested
         images: list[ArticleImage] = []
@@ -1618,14 +2347,23 @@ def _fetch_reuters_feed(
             html_content = strip_figcaption_paragraph_dupe(html_content)
 
         article = Article(
-            title=story.get("title", "Untitled"),
+            title=title,
             url=full_url,
-            author=None,  # Set from article detail below if available
+            author=None,
             date=story.get("display_time"),
             html_content=html_content,
             images=images,
+            word_count=word_count,
         )
         section.articles.append(article)
+
+    fresh_24h, fresh_48h = _count_fresh_from_timestamps(timestamps)
+    _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+        total_entries=len(capped),
+        fresh_24h=fresh_24h,
+        fresh_48h=fresh_48h,
+        attempted=attempted,
+    )
 
     return section
 
@@ -1707,8 +2445,11 @@ def _extract_reuters_article(story_path: str, include_images: bool) -> str | Non
 
 
 def _fetch_sciam_feed(
-    feed_cfg: FeedConfig, config: Config, cache: ContentCache | None = None,
+    feed_cfg: FeedConfig,
+    config: Config,
+    cache: ContentCache | None = None,
     seen_urls: set[str] | None = None,
+    exclude_urls: set[str] | None = None,
 ) -> Section:
     """Fetch articles from Scientific American's latest magazine issue.
 
@@ -1723,17 +2464,23 @@ def _fetch_sciam_feed(
 
     try:
         articles_meta = _fetch_sciam_issue_articles(feed_cfg.url)
-    except Exception:
+    except Exception as exc:
         logger.warning("SciAm issue discovery failed for %s", feed_cfg.name, exc_info=True)
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(failed=True, error=str(exc))
         return section
 
     if not articles_meta:
         logger.warning("SciAm returned no articles for %s", feed_cfg.name)
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(total_entries=0)
         return section
+
+    capped = articles_meta[:_FETCH_CAP_PER_FEED]
+    timestamps = [_parse_date_timestamp(m.get("date_published")) for m in capped]
 
     # Build synthetic feedparser-like entries and delegate to _extract_article
     consecutive_failures = 0
-    for meta in articles_meta[:_FETCH_CAP_PER_FEED]:
+    attempted = 0
+    for meta in capped:
         slug = meta.get("slug", "")
         url = f"{_SCIAM_BASE}/article/{slug}"
 
@@ -1745,11 +2492,20 @@ def _fetch_sciam_feed(
         entry = {
             "link": url,
             "title": meta.get("title", "Untitled"),
-            "author": author or None,
+            "author": _clean_author(author),
             "published": meta.get("date_published"),
         }
 
-        article = _extract_article(entry, config, cache=cache, seen_urls=seen_urls)
+        if (
+            _check_entry_skip(entry, seen_urls=seen_urls, exclude_urls=exclude_urls)
+            is _SKIPPED
+        ):
+            continue
+
+        attempted += 1
+        article = _extract_article(
+            entry, config, cache=cache, seen_urls=seen_urls, exclude_urls=exclude_urls
+        )
         if article:
             section.articles.append(article)
             consecutive_failures = 0
@@ -1762,6 +2518,14 @@ def _fetch_sciam_feed(
                     consecutive_failures,
                 )
                 break
+
+    fresh_24h, fresh_48h = _count_fresh_from_timestamps(timestamps)
+    _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+        total_entries=len(capped),
+        fresh_24h=fresh_24h,
+        fresh_48h=fresh_48h,
+        attempted=attempted,
+    )
 
     return section
 
@@ -1856,15 +2620,16 @@ def _fetch_sciam_issue_articles(feed_url: str) -> list[dict]:
 
 
 def _fetch_bof_feed(
-    feed_cfg: FeedConfig, config: Config, cache: ContentCache | None = None,
+    feed_cfg: FeedConfig,
+    config: Config,
+    cache: ContentCache | None = None,
     seen_urls: set[str] | None = None,
+    exclude_urls: set[str] | None = None,
 ) -> Section:
     """Fetch articles from Business of Fashion via homepage + Fusion JSON.
 
-    BoF's RSS feed is broken (500 error on Arc Publishing outboundfeeds
-    endpoint). The site uses Arc Publishing (same as WaPo). Full article
-    content is embedded in each page as a Fusion.globalContent JavaScript
-    object, regardless of paywall status (client-side JS paywall only).
+    Caches pre-image HTML (before _process_article_images) alongside article
+    metadata (title, author, date) so cache hits retain both images and metadata.
     """
     section = Section(name=feed_cfg.name, category=feed_cfg.category, articles_per_day=feed_cfg.articles_per_day)
     include_images = config.newspaper.include_images
@@ -1874,17 +2639,28 @@ def _fetch_bof_feed(
     homepage = _fetch_page(homepage_url, _BROWSER_USER_AGENT)
     if not homepage:
         logger.warning("BoF homepage fetch failed")
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+            failed=True, error="BoF homepage fetch failed"
+        )
         return section
 
     links = sorted(set(re.findall(r'href="(/articles/[^"]+)"', homepage)))
     if not links:
         logger.warning("No article links found on BoF homepage")
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(total_entries=0)
         return section
 
-    for link in links[:_FETCH_CAP_PER_FEED]:
+    capped = links[:_FETCH_CAP_PER_FEED]
+    timestamps: list[float | None] = []
+    attempted = 0
+
+    for link in capped:
         url = f"https://www.businessoffashion.com{link}"
 
-        if _should_skip_url(url):
+        if _should_skip_url(url) or any(seg in url for seg in _SKIP_URL_SEGMENTS):
+            continue
+        if exclude_urls is not None and url in exclude_urls:
+            logger.debug("Skipping excluded BoF URL: %s", url)
             continue
 
         # Cross-feed URL dedup
@@ -1894,15 +2670,33 @@ def _fetch_bof_feed(
                 continue
             seen_urls.add(url)
 
-        # Check article cache
+        attempted += 1
+
+        # Check article cache (pre-image HTML + metadata)
         if cache:
             found, cached_html = cache.get_article(url, include_images)
             if found:
                 if cached_html:
-                    # Build article from cached HTML — we don't have metadata
-                    # cached, so use minimal defaults
+                    meta = cache.get_article_meta(url) or {}
+                    c_title = meta.get("title", "Untitled")
+                    c_author = meta.get("author")
+                    c_date = meta.get("date")
+                    timestamps.append(_parse_date_timestamp(c_date))
+                    html_out = cached_html
+                    images: list[ArticleImage] = []
+                    if include_images:
+                        html_out, images = _process_article_images(
+                            html_out, config, cache=cache, article_url=url
+                        )
+                        html_out = strip_figcaption_paragraph_dupe(html_out)
                     section.articles.append(Article(
-                        title="Untitled", url=url, html_content=cached_html,
+                        title=c_title,
+                        url=url,
+                        author=c_author,
+                        date=c_date,
+                        html_content=html_out,
+                        images=images,
+                        word_count=_count_words(html_out),
                     ))
                 continue
 
@@ -1943,11 +2737,13 @@ def _fetch_bof_feed(
                     orig = el.get("additional_properties", {})
                     img_url = orig.get("originalUrl", "")
                 if img_url:
-                    alt = el.get("alt_text", "") or el.get("subtitle", "")
+                    alt = _html_mod.escape(
+                        el.get("alt_text", "") or el.get("subtitle", ""), quote=True
+                    )
                     caption = el.get("caption", "")
                     img_html = f'<figure><img src="{img_url}" alt="{alt}"/>'
                     if caption:
-                        img_html += f"<figcaption>{caption}</figcaption>"
+                        img_html += f"<figcaption>{_html_mod.escape(caption)}</figcaption>"
                     img_html += "</figure>"
                     html_parts.append(img_html)
             elif el_type == "list":
@@ -1966,55 +2762,58 @@ def _fetch_bof_feed(
                 cache.set_article(url, include_images, None)
             continue
 
-        html_content = "\n".join(html_parts)
-        html_content = _normalize_html(html_content)
-
         # Extract metadata from Fusion JSON
         title = data.get("headlines", {}).get("basic", "") or "Untitled"
         author = None
         credits = data.get("credits", {}).get("by", [])
         if credits:
-            author = credits[0].get("name")
-        date = data.get("display_date")
+            author = _clean_author(credits[0].get("name"))
+        date_str = data.get("display_date")
+        timestamps.append(_parse_date_timestamp(date_str))
 
-        # Title dedup + heading downgrade
-        html_content = _strip_duplicate_title(html_content, title)
-        html_content = _downgrade_body_headings(html_content)
-        html_content = _dedup_consecutive_paragraphs(html_content)
-
-        # Content filtering pipeline
-        html_content = strip_junk(html_content)
-        html_content = strip_lede_dupe(html_content)
-        html_content = strip_section_junk(html_content)
-        html_content = strip_trailing_junk(html_content)
-        if detect_paywall(html_content, url):
+        pre_image_html = _finalize_article_html("\n".join(html_parts), title, url)
+        if not pre_image_html or detect_paywall(pre_image_html, url) or check_quality(pre_image_html):
             if cache:
                 cache.set_article(url, include_images, None)
             continue
-        if check_quality(html_content):
+
+        word_count = _count_words(pre_image_html)
+        if word_count > MAX_ARTICLE_WORDS:
             if cache:
                 cache.set_article(url, include_images, None)
             continue
+
+        # Cache PRE-IMAGE HTML + metadata so cache hits retain images and metadata
+        if cache:
+            cache.set_article(url, include_images, pre_image_html)
+            cache.set_article_meta(url, {"title": title, "author": author, "date": date_str})
 
         # Process images
-        images: list[ArticleImage] = []
+        html_content = pre_image_html
+        images = []
         if include_images and html_content:
             html_content, images = _process_article_images(
                 html_content, config, cache=cache, article_url=url
             )
             html_content = strip_figcaption_paragraph_dupe(html_content)
 
-        if cache:
-            cache.set_article(url, include_images, html_content)
-
         section.articles.append(Article(
             title=title,
             url=url,
             author=author,
-            date=date,
+            date=date_str,
             html_content=html_content,
             images=images,
+            word_count=word_count,
         ))
+
+    fresh_24h, fresh_48h = _count_fresh_from_timestamps(timestamps)
+    _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+        total_entries=len(capped),
+        fresh_24h=fresh_24h,
+        fresh_48h=fresh_48h,
+        attempted=attempted,
+    )
 
     return section
 
@@ -2034,27 +2833,31 @@ def _clean_ft_html(html: str) -> str:
 
     # 1. Remove non-renderable elements entirely
     for tag in ("video", "iframe", "button", "svg"):
-        for el in doc.xpath(f"//{tag}"):
-            el.getparent().remove(el)
+        for el in list(doc.xpath(f"//{tag}")):
+            parent = el.getparent()
+            if parent is not None:
+                parent.remove(el)
 
-    # 2. Remove Flourish chart containers (show error messages on e-readers)
-    for el in doc.xpath('//*[contains(@class,"flourish")]'):
-        el.getparent().remove(el)
-
-    # 3. Remove o-expander widgets
-    for el in doc.xpath('//*[contains(@class,"o-expander")]'):
-        el.getparent().remove(el)
+    # 2. Remove Flourish chart containers, o-expander widgets, and recommended asides
+    for cls in ("flourish", "o-expander", "n-content-recommended"):
+        for el in list(doc.xpath(f'//*[contains(@class,"{cls}")]')):
+            parent = el.getparent()
+            if parent is not None:
+                parent.remove(el)
 
     # 4. Unwrap <picture> → keep inner <img>, remove <source> tags
-    for picture in doc.xpath("//picture"):
+    for picture in list(doc.xpath("//picture")):
+        parent = picture.getparent()
+        if parent is None:
+            continue
         img = picture.find(".//img")
         if img is not None:
-            picture.getparent().replace(picture, img)
+            parent.replace(picture, img)
         else:
-            picture.getparent().remove(picture)
+            parent.remove(picture)
 
     # 5. Flatten n-content-layout wrappers (keep children)
-    for el in doc.xpath('//*[contains(@class,"n-content-layout")]'):
+    for el in list(doc.xpath('//*[contains(@class,"n-content-layout")]')):
         parent = el.getparent()
         if parent is not None:
             idx = list(parent).index(el)
@@ -2063,14 +2866,14 @@ def _clean_ft_html(html: str) -> str:
             parent.remove(el)
 
     # 6. Remove empty <li/> tags
-    for li in doc.xpath("//li"):
+    for li in list(doc.xpath("//li")):
         if li.text is None and len(li) == 0 and not (li.tail and li.tail.strip()):
             parent = li.getparent()
             if parent is not None:
                 parent.remove(li)
 
     # 7. Prefer editorial figcaption over alt-text figcaption
-    for figure in doc.xpath("//figure"):
+    for figure in list(doc.xpath("//figure")):
         figcaptions = figure.findall("figcaption")
         if len(figcaptions) >= 2:
             editorial = [fc for fc in figcaptions
@@ -2096,15 +2899,16 @@ def _clean_ft_html(html: str) -> str:
 
 
 def _extract_ft_articles(
-    feed_cfg: FeedConfig, config: Config, cache: ContentCache | None = None,
+    feed_cfg: FeedConfig,
+    config: Config,
+    cache: ContentCache | None = None,
     seen_urls: set[str] | None = None,
+    exclude_urls: set[str] | None = None,
 ) -> Section:
     """Fetch FT articles using Playwright headless Chromium.
 
-    FT is behind Cloudflare bot protection — only a real browser can solve
-    the JS challenge. The outbrain UA grants full-text access once past CF.
-
-    Returns empty section if playwright is not installed (graceful degradation).
+    Caches pre-image HTML (before _process_article_images) so cache hits retain
+    images cleanly. Populates real _feed_entry_info from the FT RSS entries.
     """
     section = Section(name=feed_cfg.name, category=feed_cfg.category, articles_per_day=feed_cfg.articles_per_day)
 
@@ -2112,6 +2916,7 @@ def _extract_ft_articles(
         from playwright.sync_api import sync_playwright
     except ImportError:
         logger.info("Playwright not installed — skipping FT extraction")
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(total_entries=0)
         return section
 
     include_images = config.newspaper.include_images
@@ -2123,25 +2928,38 @@ def _extract_ft_articles(
     else:
         try:
             feed = feedparser.parse(feed_cfg.url)
-        except Exception:
+        except Exception as exc:
             logger.warning("FT RSS feed fetch failed: %s", feed_cfg.name)
+            _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(failed=True, error=str(exc))
             return section
         if feed.bozo and not feed.entries:
             logger.error("Failed to parse FT feed %s: %s", feed_cfg.name, feed.bozo_exception)
+            _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+                failed=True, error=str(feed.bozo_exception)
+            )
             return section
         if cache:
             cache.set_feed(feed_cfg.url, feed.entries)
         entries = feed.entries[:_FETCH_CAP_PER_FEED]
 
     if not entries:
+        _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(total_entries=0)
         return section
+
+    fresh_24h = 0
+    fresh_48h = 0
+    for e in entries:
+        age = _entry_age_hours(e)
+        if age is not None:
+            if age <= 24:
+                fresh_24h += 1
+            if age <= 48:
+                fresh_48h += 1
 
     UA = "Mozilla/5.0 (Java) outbrain"
     max_age = _freshness_window_days(feed_cfg)
-    # Same consecutive-failure abort as RSS feeds: when FT's bot protection
-    # rejects the browser, every article times out (~11s each), so stop early
-    # instead of burning ~3.5 min per feed.
     consecutive_failures = 0
+    attempted = 0
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -2163,9 +2981,13 @@ def _extract_ft_articles(
                 continue
             if _should_skip_url(url) or _should_skip_title(title):
                 continue
+            if any(seg in url for seg in _SKIP_URL_SEGMENTS):
+                continue
             if _is_stale_entry(entry, max_age):
                 continue
             if _is_premium_title(title):
+                continue
+            if exclude_urls is not None and url in exclude_urls:
                 continue
 
             # Skip live blogs
@@ -2180,21 +3002,36 @@ def _extract_ft_articles(
                     continue
                 seen_urls.add(url)
 
-            # Check article cache
+            attempted += 1
+
+            author = entry.get("author")
+            if not author and entry.get("authors"):
+                author = entry["authors"][0].get("name")
+            author = _clean_author(author)
+            date_str = entry.get("published") or entry.get("updated")
+
+            # Check article cache (pre-image HTML)
             if cache:
                 found, cached_html = cache.get_article(url, include_images)
                 if found:
                     if cached_html:
-                        author = entry.get("author")
-                        if not author and entry.get("authors"):
-                            author = entry["authors"][0].get("name")
-                        if author and author.startswith("By "):
-                            author = author[3:]
-                        date = entry.get("published") or entry.get("updated")
+                        html_out = cached_html
+                        images: list[ArticleImage] = []
+                        if include_images:
+                            html_out, images = _process_article_images(
+                                html_out, config, cache=cache, article_url=url
+                            )
+                            html_out = strip_figcaption_paragraph_dupe(html_out)
                         section.articles.append(Article(
-                            title=title, url=url, author=author, date=date,
-                            html_content=cached_html,
+                            title=title,
+                            url=url,
+                            author=author,
+                            date=date_str,
+                            html_content=html_out,
+                            images=images,
+                            word_count=_count_words(html_out),
                         ))
+                        consecutive_failures = 0
                     continue
 
             page = context.new_page()
@@ -2206,43 +3043,35 @@ def _extract_ft_articles(
                 )
                 article_el = page.query_selector("#article-body")
                 if article_el:
-                    html_content = article_el.inner_html()
-                    html_content = _clean_ft_html(html_content)
-                    html_content = _normalize_html(html_content)
+                    raw_ft = _clean_ft_html(article_el.inner_html())
+                    pre_image_html = _finalize_article_html(raw_ft, title, url)
 
-                    # Title dedup + heading downgrade
-                    html_content = _strip_duplicate_title(html_content, title)
-                    html_content = _downgrade_body_headings(html_content)
-                    html_content = _dedup_consecutive_paragraphs(html_content)
+                    if (
+                        pre_image_html
+                        and not detect_paywall(pre_image_html, url)
+                        and not check_quality(pre_image_html)
+                        and _count_words(pre_image_html) <= MAX_ARTICLE_WORDS
+                    ):
+                        # Cache PRE-IMAGE HTML so cache hits retain images
+                        if cache:
+                            cache.set_article(url, include_images, pre_image_html)
 
-                    # Content filtering pipeline
-                    html_content = strip_junk(html_content)
-                    html_content = strip_lede_dupe(html_content)
-                    html_content = strip_section_junk(html_content)
-                    html_content = strip_trailing_junk(html_content)
-
-                    if not detect_paywall(html_content, url) and not check_quality(html_content):
-                        # Process images
-                        images: list[ArticleImage] = []
+                        html_content = pre_image_html
+                        images = []
                         if include_images:
                             html_content, images = _process_article_images(
                                 html_content, config, cache=cache, article_url=url
                             )
                             html_content = strip_figcaption_paragraph_dupe(html_content)
 
-                        if cache:
-                            cache.set_article(url, include_images, html_content)
-
-                        author = entry.get("author")
-                        if not author and entry.get("authors"):
-                            author = entry["authors"][0].get("name")
-                        if author and author.startswith("By "):
-                            author = author[3:]
-                        date = entry.get("published") or entry.get("updated")
-
                         section.articles.append(Article(
-                            title=title, url=url, author=author, date=date,
-                            html_content=html_content, images=images,
+                            title=title,
+                            url=url,
+                            author=author,
+                            date=date_str,
+                            html_content=html_content,
+                            images=images,
+                            word_count=_count_words(pre_image_html),
                         ))
                         consecutive_failures = 0
                         continue
@@ -2261,6 +3090,13 @@ def _extract_ft_articles(
                 page.close()
 
         browser.close()
+
+    _feed_entry_info[feed_cfg.url] = _FeedEntryInfo(
+        total_entries=len(entries),
+        fresh_24h=fresh_24h,
+        fresh_48h=fresh_48h,
+        attempted=attempted,
+    )
 
     return section
 
@@ -2294,21 +3130,30 @@ def _extract_via_archive(url: str, include_images: bool) -> str | None:
 def _extract_paginated_content(
     url: str, raw_page: str, include_images: bool
 ) -> str | None:
-    """Follow pagination links and concatenate content.
+    """Follow pagination links sharing the article's base path and concatenate content.
 
     Technique from Calibre's ars_technica.recipe by Kovid Goyal.
     """
+    base_parsed = urlparse(url)
+    base_path = base_parsed.path.rstrip("/")
     seen = {url.rstrip("/")}
     pages = []
     for match in _PAGINATION_LINK_RE.finditer(raw_page):
-        page_url = match.group(1)
+        raw_href = match.group(1)
         page_num = int(match.group(2))
-        if page_url.startswith("/"):
-            parsed = urlparse(url)
-            page_url = f"{parsed.scheme}://{parsed.netloc}{page_url}"
-        if page_url.rstrip("/") in seen or page_num <= 1:
+        if page_num <= 1:
             continue
-        seen.add(page_url.rstrip("/"))
+        page_url = urljoin(url, raw_href)
+        cand_parsed = urlparse(page_url)
+        # Constrain to pagination URLs sharing the article's exact base path
+        if cand_parsed.netloc != base_parsed.netloc:
+            continue
+        if cand_parsed.path.rstrip("/") != f"{base_path}/{page_num}":
+            continue
+        norm_url = page_url.rstrip("/")
+        if norm_url in seen:
+            continue
+        seen.add(norm_url)
         pages.append((page_num, page_url))
 
     if not pages:
@@ -2450,7 +3295,7 @@ def _extract_from_json_ld(html_source: str) -> str | None:
 def _normalize_html(html: str) -> str:
     """Normalize extracted HTML for consistent EPUB output.
 
-    Applied to ALL extraction paths (trafilatura, bot UA, JSON-LD) for
+    Applied to ALL extraction paths (trafilatura, bot UA, JSON-LD, APIs) for
     consistent output. Rules applied sequentially from _NORMALIZE_RULES.
     """
     for pattern, replacement in _NORMALIZE_RULES:
@@ -2464,8 +3309,9 @@ def _strip_duplicate_title(html: str, title: str) -> str:
     """Remove <h1>/<h2> from extracted HTML if it matches the article title.
 
     Scans ALL h1/h2 tags in the body (not just leading), removing any that
-    fuzzy-match the title. This handles cases where a <figure> or other
-    element precedes the title heading.
+    match the title. Exact matches always strip; containment matches require
+    the shorter string to be >= 15 chars AND >= 55% of the longer string's
+    length so short section subheadings like '<h2>Oil</h2>' are never dropped.
     """
     if not title or not html:
         return html
@@ -2483,8 +3329,13 @@ def _strip_duplicate_title(html: str, title: str) -> str:
         ).strip()
         if not heading_clean:
             return False
-        # Containment in both directions
-        return heading_clean in title_clean or title_clean in heading_clean
+        if heading_clean == title_clean:
+            return True
+        shorter = min(len(heading_clean), len(title_clean))
+        longer = max(len(heading_clean), len(title_clean))
+        if shorter >= 15 and (shorter / longer) >= 0.55:
+            return heading_clean in title_clean or title_clean in heading_clean
+        return False
 
     def _replace(match: re.Match) -> str:
         if _is_match(match.group(2)):

@@ -79,6 +79,19 @@ class TestArticleCache:
         assert cache.stats.article_misses == 1
         assert cache.stats.article_hits == 1
 
+    def test_article_meta_storage(self):
+        cache = ContentCache()
+        assert cache.get_article_meta("https://example.com/a") is None
+        cache.set_article_meta(
+            "https://example.com/a",
+            {"title": "Story", "author": "Jane", "date": "2026-05-01"},
+        )
+        assert cache.get_article_meta("https://example.com/a") == {
+            "title": "Story",
+            "author": "Jane",
+            "date": "2026-05-01",
+        }
+
 
 class TestImageCache:
     def test_miss_returns_false_none(self):
