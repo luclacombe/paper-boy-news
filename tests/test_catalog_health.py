@@ -336,7 +336,7 @@ class TestCatalogHealthAndBuildWorkflows:
         steps = data["jobs"]["catalog-health"]["steps"]
         assert any("scripts/check_catalog_health.py" in s.get("run", "") for s in steps)
 
-    def test_build_newspaper_workflow_logs_visible(self):
+    def test_build_newspaper_workflow_logs_visible_web_url_and_daily_cleanup_window(self):
         data = self._load("build-newspaper.yml")
         steps = data["jobs"]["build"]["steps"]
 
@@ -344,3 +344,8 @@ class TestCatalogHealthAndBuildWorkflows:
         assert "/dev/null" not in build_step["run"], (
             "build_for_users.py output must not be silenced to /dev/null"
         )
+        assert build_step["env"].get("WEB_APP_URL") == "https://www.paper-boy-news.com"
+
+        precheck_step = next(s for s in steps if s.get("id") == "precheck")
+        assert "UTC_HOUR" in precheck_step["run"]
+        assert "-eq 3" in precheck_step["run"]

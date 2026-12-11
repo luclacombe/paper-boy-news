@@ -289,7 +289,7 @@ export function DeliverySection({
                 type="button"
                 onClick={() => handleDeviceChange(d.value)}
                 className={cn(
-                  "flex-1 py-2.5 font-headline text-xs transition-colors",
+                  "flex-1 px-1.5 py-2.5 font-headline text-xs leading-tight transition-colors",
                   "border-r border-rule-gray last:border-r-0",
                   isSelected
                     ? "letterpress bg-ink font-bold text-newsprint"
@@ -497,6 +497,29 @@ export function DeliverySection({
               </ol>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Web Reader config */}
+      {values.deliveryMethod === "web" && (
+        <div className="space-y-1.5">
+          <Label className="font-headline text-sm text-ink">
+            Email address{" "}
+            <span className="font-body text-xs font-normal text-caption">
+              (optional)
+            </span>
+          </Label>
+          <Input
+            type="email"
+            value={values.recipientEmail}
+            onChange={(e) => update({ recipientEmail: e.target.value })}
+            placeholder={userEmail || "you@example.com"}
+          />
+          <p className="font-body text-xs text-caption">
+            Defaults to your account email
+            {userEmail ? ` (${userEmail})` : ""} if left blank. Sent from{" "}
+            <strong>delivery@paper-boy-news.com</strong>.
+          </p>
         </div>
       )}
 

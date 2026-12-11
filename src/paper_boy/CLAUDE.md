@@ -40,20 +40,23 @@ src/paper_boy/
 ├── cache.py          # In-memory content cache (ContentCache, CacheStats)
 ├── cli.py            # Click CLI entry point (build, deliver commands)
 ├── config.py         # YAML config loading + validation (Config, FeedConfig w/ category + frequency metadata, DeliveryConfig, EmailConfig)
-├── feeds.py          # RSS fetching, article text extraction, image optimization, Section w/ category, FeedObservation stats collection
-├── filters.py        # Post-extraction content filters (junk stripping, paywall detection, quality gate)
-├── epub.py           # EPUB generation with category grouping, dividers, EPUB3 landmarks nav
-├── cover.py          # Cover image generation (600x900px, category-aware labels)
-├── delivery.py       # Delivery backends: Google Drive, Resend email, local
-├── email_template.py # Branded HTML email templates (delivery, failure notification, admin alert)
-└── main.py           # Orchestration: fetch → build → deliver (returns BuildResult)
+├── feeds.py          # RSS/API fetching (ESPN Core API, WP REST API, RSS-first fast path), extraction, image optimization, FeedObservation stats
+├── filters.py        # Post-extraction content filters (lxml junk stripping, paywall, quality, EPUB & web XSS sanitizers)
+├── epub.py           # EPUB generation with category grouping, SHA-256 image dedup, dark-mode CSS, HTML-escaped metadata
+├── web_edition.py    # Web Reader JSON + SHA-256-deduped JPEG bundle builder (`build_web_edition`)
+├── cover.py          # Cover image generation (600x900px, pixel-accurate wrapping, HTML-stripped headlines)
+├── delivery.py       # Delivery backends: Google Drive, Resend EPUB email, Resend web link, local
+├── email_template.py # Branded HTML email templates (EPUB delivery, web link delivery, failure notification, admin alert)
+└── main.py           # Orchestration: fetch → build (EPUB and/or web bundle) → deliver (returns BuildResult)
 ```
 
 ## Key Functions
 
-- `main.build_newspaper(config, cache=None) → BuildResult` — Main pipeline: fetch feeds → build EPUB → return result. `BuildResult` includes `feed_observations` (pre-budget per-feed stats)
+- `main.build_newspaper(config, ..., exclude_urls=None, build_epub_file=True, build_web_bundle=False) → BuildResult` — Main pipeline: fetch feeds (skipping `exclude_urls`) → build EPUB and/or `WebEditionBundle` → return `BuildResult` (includes `feed_observations`, `article_urls`, optional `web_edition`)
 - `main.build_and_deliver(config, cache=None) → BuildResult` — Build + deliver EPUB
-- `feeds.fetch_feeds(config, cache=None, seen_urls=None) → list[Section]` — Fetch all configured feeds, extract articles. Collects `FeedObservation` data as a side effect (retrieved via `get_feed_observations()`)
+- `feeds.fetch_feeds(config, cache=None, exclude_urls=None) → list[Section]` — Fetch all configured feeds, extract articles, skip `exclude_urls` without counting as failures. Always records `FeedObservation` for every feed (including `failed=True` on exceptions)
+- `web_edition.build_web_edition(sections, config, edition_date=None) → WebEditionBundle` — Build sanitized web reader JSON + SHA-256-deduplicated image bytes
+- `delivery.deliver_resend_web_link(read_url, config, ...) → str | None` — Send attachment-free Resend email with private `/read/[token]` link and headlines preview
 - `feeds.get_feed_observations() → list[FeedObservation]` — Returns per-feed stats from the last `fetch_feeds()` call (entry counts, freshness, word counts, extraction rates). Used by build pipeline to populate `feed_stats` table
 - `cache.ContentCache` — In-memory cache for feed entries, article HTML, and image bytes
 - `epub.build_epub(sections, config) → path` — Generate EPUB file
@@ -87,7 +90,7 @@ delivery:
 
 Two budget modes (time-based preferred, article-count as CLI fallback):
 
-- **`apply_reading_time_budget(sections, target_minutes)`** — word count / 238 WPM. Scarcity-aware: when `Section.articles_per_day` is set (from `feed_stats`), uses real frequency for scarcity ranking; otherwise approximates from article count / 20. Scarce sources get priority in both phases. 5-minute overshoot cap prevents awkward cuts while keeping the budget soft.
+- **`apply_reading_time_budget(sections, target_minutes)`** — word count / 238 WPM. Scarcity-aware: uses `Section.articles_per_day` (effective extractable rate from `feed_stats`) with `1.5` fallback for un-statted feeds. Phase 1 protects multi-source diversity against oversized longform pieces (preferring a shorter fitting article before deferring oversized essays), and Phase 2 scans past oversized articles to find shorter fitting pieces in the same section within the 5-minute overshoot cap.
 - **`apply_article_budget(sections, budget)`** — fixed article count, simple round-robin. CLI fallback when `reading_time_minutes` is 0.
 
 Both share the same two-phase structure:
@@ -122,7 +125,10 @@ Web app builds always use time mode — `build_for_users.py` parses `reading_tim
 - EPUB3 format for universal e-reader support
 - `calibre:series` metadata for Kobo series grouping, standard EPUB3 series for all devices
 - Multi-strategy article extraction with fallback chain (`_extract_article_content`):
-  0. Domain-specific handlers:
+  0. Official API & domain-specific handlers:
+     - ESPN (`_fetch_espn_feed`): official public Core API (`content.core.api.espn.com/v1/sports/news`) with honest UA, skips `premium: true` (ESPN+) cleanly, extracts full `story` HTML + images + metadata.
+     - WordPress REST API (`_fetch_wp_json_feed`): generic official `/wp-json/wp/v2/posts` handler powering Inside Climate News and The Hill (parses `content.rendered`, `_embedded.author`, `_embedded.wp:featuredmedia`).
+     - Smart RSS-first fast path (`_RSS_FIRST_DOMAINS`: Politico, Axios, DPReview, Semafor, Carbon Brief, The 19th) + immediate S1-failure rich RSS fallback (>=250 clean words), avoiding unnecessary 403 fetches.
      - Washington Post (`_extract_wapo_article`): article-level handler. Googlebot UA + Google referrer + X-Forwarded-For headers to bypass paywall. Parses `__NEXT_DATA__` JSON for structured content (headlines, text, images, lists). RSS feeds at `feeds.washingtonpost.com/rss/{section}`. Interactive pages skipped. Technique from Calibre's `wash_post.recipe` by unkn0wn.
      - Bloomberg (`_fetch_bloomberg_feed` + `_extract_bloomberg_article`): feed-level handler, bypass RSS entirely, mobile app API. Section listing via nav API → article HTML from `/bw/news/stories/{id}`. Supports section feeds (`/markets`, `/technology`) and Businessweek magazine (`/businessweek`). CDN API returns gzip. All API calls send the Android app UA (`_BLOOMBERG_API_UA = "BloombergHorseshoe|Android|16|6.66.0"`): since Sept 2026 the story endpoints return 403 to any other UA (section listings still work). UA from Calibre's `bloomberg.recipe` 2026-09-13 update.
      - Reuters (`_fetch_reuters_feed` + `_extract_reuters_article`): feed-level handler, section listing + article detail as structured JSON. **Broken since ~Oct 2026**: reuters.com (mobile API included) answers every non-browser request with a 401 anti-bot interstitial; Calibre now drives a stealth browser (camoufox). Reuters feeds removed from the web catalog (Nov 2026); handler kept for CLI configs.

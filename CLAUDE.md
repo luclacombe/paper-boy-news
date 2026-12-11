@@ -4,7 +4,7 @@ Automated morning newspaper generator for e-readers (Kobo, Kindle, reMarkable).
 
 ## Project Overview
 
-Paper Boy News fetches news from RSS feeds, compiles them into a well-formatted EPUB, and delivers it to e-readers via Google Drive (Kobo), email (Resend from `delivery@paper-boy-news.com`), or direct download.
+Paper Boy News fetches news from RSS feeds and official public news APIs, compiles them into an e-ink EPUB or private web edition, and delivers them via expiring Web Reader email links, email attachments (Kindle/Resend from `delivery@paper-boy-news.com`), wireless sync (KOReader/OPDS), Google Drive (Kobo), or direct download.
 
 The project has two main components:
 
@@ -47,14 +47,15 @@ Two-phase scheduled pipeline (6 build windows + delivery checks):
 3. `build_for_users.py` builds only users whose local time is midnight–5 AM (others caught by next window)
 3b. If any user has FT feeds, Playwright + Chromium are conditionally installed (~15-20s)
 4. `fetch_feed_stats_map()` batch-queries `feed_stats` once per window — populates `FeedConfig.articles_per_day` and `estimated_read_min` for frequency-aware freshness windows and budget allocation
-5. Shared `ContentCache` deduplicates RSS fetches, article extraction, and image downloads across users in the window
-6. EPUBs uploaded to Supabase Storage; records set to `status: "built"` (or `"delivered"` for local/download users)
-7. Feed observations (pre-budget per-feed stats) upserted to `feed_stats` table — entry counts, freshness, word counts, extraction rates, rolling averages
+5. Shared `ContentCache` deduplicates RSS fetches, article extraction, and image downloads across users in the window. Per-user 14-day `article_urls` history prevents scarce/weekly articles from repeating across consecutive days
+6. EPUBs uploaded to Supabase Storage (`epubs` bucket) or web bundles uploaded to `web_editions` + `web-editions` Storage bucket (for `"web"` delivery); records set to `status: "built"` (or `"delivered"` for local/koreader users)
+7. Feed observations (pre-budget per-feed stats, including `EmptyEditionError` and failed feeds) are aggregated once per window and upserted to `feed_stats` — computing rolling 30-day `articles_per_day`, `extractable_per_day`, `estimated_read_min`, `extraction_rate`, `consecutive_zero_days`, and `health_status`
+8. `cleanup_expired_editions()` purges expired `web_editions` (24h post-open / 7d unopened) + Storage images, hard-deletes purged metadata >30d old, and cleans EPUB files >14d old (guaranteed daily at `03:45 UTC`)
 
 **Deliver phase** (every 30 min at :00/:30):
 1. GitHub Actions cron triggers `BUILD_MODE=deliver`
-2. `build_for_users.py` scans for `status: "built"` records within ±15 min of each user's delivery window
-3. Downloads EPUB from Storage, delivers via Google Drive/Resend email, updates to `status: "delivered"`
+2. `build_for_users.py` scans for `status: "built"` records ≤36h old whose local delivery time has been reached (within -15 min ahead, or catch-up if a prior run was delayed)
+3. Delivers via Resend web link (no attachment, for `"web"`), Resend EPUB attachment (`"email"`), or Google Drive, then updates to `status: "delivered"`
 
 **"Get it now" flow** (on-demand):
 1. Next.js server action creates `delivery_history` record with `status: "building"` + snapshots `delivery_method`
@@ -78,12 +79,16 @@ Two-phase scheduled pipeline (6 build windows + delivery checks):
 src/paper_boy/           # Core Python library + CLI (see src/paper_boy/CLAUDE.md)
   cache.py               # In-memory content cache (feeds, articles, images)
   email_template.py      # Branded HTML email templates (delivery + failure notification)
-  feeds.py               # RSS fetching, article text extraction, image optimization, domain-specific handlers (FT/BoF/Bloomberg/Reuters/WaPo/SciAm)
-  filters.py             # Post-extraction content filters (paywall, junk, quality)
+  feeds.py               # RSS/API fetching (ESPN Core API, WP REST API, RSS-first fast path), article extraction, image optimization, domain handlers
+  filters.py             # Post-extraction content filters (lxml junk stripping, paywall, quality, EPUB & web XSS sanitizers)
+  web_edition.py         # Structured web edition JSON + SHA-256-deduped image bundle generator for `/read/[token]`
 web/                     # Next.js web app (see web/CLAUDE.md)
+  src/app/read/[token]/  # Private expiring web reader (no login required, 24h post-open / 7d unopened TTL)
+  src/app/api/read/      # Bot-safe first-open beacon (`/api/read/[token]/open`)
   src/app/api/opds/      # OPDS feed + EPUB download proxy (token-based auth)
 scripts/                 # Build + utility scripts for GitHub Actions
-  build_for_users.py     # Build runner (3 modes: build, deliver, on-demand) + feed stats upsert + failure notifications
+  build_for_users.py     # Build runner (4 modes: build, deliver, cleanup, on-demand) + feed health upsert + storage cleanup + failure notifications
+  check_catalog_health.py # Weekly full-catalog health sweep (updates feed_stats + sends admin digest on broken/degraded feeds)
   seed_feed_stats.py     # Seed/update feed_stats table (RSS scan or --from-build for full stats)
 legacy/streamlit/        # Archived Streamlit prototype
 legacy/api/              # Archived FastAPI backend (replaced by GitHub Actions)
@@ -229,8 +234,9 @@ Do NOT write implementation details to auto-memory (`MEMORY.md`). Memory is only
 - **OPDS tokens**: 90-day expiry (`opds_token_expires_at`), auto-regenerate on expire. `Referrer-Policy: no-referrer` on all OPDS responses
 - **Input validation**: Zod schema on `updateUserConfig()`, URL scheme validation on `addFeed()`/`setFeeds()`/`completeOnboarding()`
 - **Security headers**: `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Strict-Transport-Security`, `Referrer-Policy`, `Permissions-Policy` via `next.config.ts`
-- **XSS prevention**: `nh3` HTML sanitizer strips `<script>`, event handlers, `javascript:` URIs before EPUB insertion (see `filters.py:sanitize_html()`)
-- **Account deletion**: Profile (credentials) deleted first, then storage, then auth user — partial failure never leaves sensitive data orphaned
+- **Web Reader tokens**: 256-bit hex capability tokens (`secrets.token_hex(32)`), regex-validated before DB query, bot-safe client open beacon (`POST /api/read/[token]/open`), `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex, nofollow, noarchive`, `Cache-Control: private, no-store`, generic non-leaking OG metadata. `sanitize_html_for_web()` strips all `class`/`id`/`style` and non-placeholder external `<img>` tags
+- **XSS prevention**: `nh3` HTML sanitizer strips `<script>`, event handlers, `javascript:` URIs before EPUB (`sanitize_html()`) and web reader (`sanitize_html_for_web()`) insertion (see `filters.py`). All EPUB metadata is HTML-escaped
+- **Account deletion**: `web_editions` storage paths captured first, then profile (credentials + cascade) deleted, then `epubs` and `web-editions` storage cleaned, then auth user deleted — partial failure never leaves sensitive data orphaned
 - **GitHub Actions**: Actions pinned to commit SHAs, `record_id` UUID-validated before use
 - **GDrive API**: Single quotes escaped in folder name queries
 - **Dependabot**: Automated security updates for npm, pip, and GitHub Actions (`.github/dependabot.yml`)
@@ -318,15 +324,16 @@ Observed per-feed metrics stored in the `feed_stats` table (global, not per-user
 **Data collected per feed (per build):**
 - Entry counts: `total_entries`, `fresh_24h`, `fresh_48h`, `attempted`, `extracted`
 - Content metrics: `avg_word_count`, `median_word_count`, `avg_images`
-- Derived: `articles_per_day` (rolling 7–30 day avg), `estimated_read_min` (median words ÷ 238 WPM), `daily_read_min` (frequency × per-article time)
-- `history` JSONB: rolling 30-day array of daily observations
+- Derived: `articles_per_day` (rolling 30d avg `fresh_24h`), `extractable_per_day` (rolling 30d avg `extracted`), `estimated_read_min` (rolling 30d median words across `extracted > 0` days ÷ 238 WPM — never clobbered to 0 on quiet days), `daily_read_min` (`extractable_per_day × estimated_read_min`), `extraction_rate` (7d `extracted / attempted`), `consecutive_zero_days`, `health_status` (`healthy | quiet | degraded | broken | unknown`)
+- `history` JSONB: rolling 30-day array of daily observations (`date`, `fresh_24h`, `attempted`, `extracted`, `avg_words`, `median_words`, `failed`)
 
 **How stats are populated:**
-1. **Scheduled builds** (automatic): Every GitHub Actions build upserts observations for all feeds in that run via `upsert_feed_stats()` in `build_for_users.py`
-2. **Local build → push** (manual, two steps):
+1. **Scheduled builds** (automatic): Each GitHub Actions build window aggregates observations across all users (including `EmptyEditionError` and failed feeds) and upserts once via `upsert_feed_stats()` in `build_for_users.py`
+2. **Weekly catalog health sweep** (automatic): `.github/workflows/catalog-health.yml` runs `scripts/check_catalog_health.py` every Sunday across all 72 catalog feeds (including unsubscribed feeds) and emails an admin digest if any feed becomes `degraded` or `broken`
+3. **Local build → push** (manual, two steps):
    - `paper-boy build --no-limit` (or `/build-audit`) — builds EPUB + auto-saves `audit/feed-observations.json` with full extraction stats
    - `python scripts/seed_feed_stats.py --from-build` — reads the JSON, upserts to Supabase with history merging
-3. **RSS scan** (manual, fast): `python scripts/seed_feed_stats.py` — fetches RSS entry counts only (no extraction), useful for initial seeding
+4. **RSS scan** (manual, fast): `python scripts/seed_feed_stats.py` — fetches RSS entry counts only (no extraction), useful for initial seeding
 
 **Key files:**
 - `src/paper_boy/feeds.py` — `FeedObservation` dataclass, `get_feed_observations()`, observation collection in `fetch_feeds()`
@@ -338,8 +345,9 @@ Observed per-feed metrics stored in the `feed_stats` table (global, not per-user
 ## Current Status
 
 - Core library, auth, and server actions are complete
-- Dashboard (`/dashboard`) — 11-state status card (including `awaiting-delivery`, `fetched-early`), async build with polling, past editions, schedule nudges, "Send to device" via File System Access API (Chrome/Edge). Build-in-progress state takes priority over setup-incomplete (safe when settings change mid-build)
-- Settings (`/settings`) — accordion with 5 colored-border cards (Sources, Delivery, Schedule, Paper, Account), batch save with undo toast (3s countdown + halftone texture), chip grid source selection with category/frequency filters, per-page header with sign out. Deep linking from dashboard via `?open=`. Sources/Delivery/Schedule locked during active builds. Google Drive delivery temporarily disabled via `GOOGLE_DRIVE_DISABLED` flag in `constants.ts` (grayed out with "Coming soon" badge). Account section: email display, password change (email users), account deletion with confirmation
+- **Web Reader delivery (`"web"`)** — first-class zero-friction delivery method (default for `"other"` / "Phone, Tablet & Web", also available for Kobo and reMarkable). Builds a lightweight JSON + deduped JPEG bundle (`web_editions` table + `web-editions` private Storage bucket), emails a headline-preview link via Resend (no EPUB attachment), and renders a broadsheet reading UI at `/read/[token]` with Newsprint/Paper/Night themes, font sizing, TOC drawer, and bot-safe 24h post-open / 7d unopened expiry + automatic Storage cleanup
+- Dashboard (`/dashboard`) — 11-state status card (including `awaiting-delivery`, `fetched-early`, `empty` with retry), primary "Read today's paper" CTA for active web editions, expandable "Today's headlines" preview, Americas-safe edition dates, async build with polling, past editions, schedule nudges, "Send to device" via File System Access API (Chrome/Edge)
+- Settings (`/settings`) — accordion with 5 colored-border cards (Sources, Delivery, Schedule, Paper, Account), batch save with undo toast, chip grid source selection (72 curated feeds across 18 categories + visible/removable Custom RSS feeds + amber/red source health indicators), weighted BudgetBar with under-filled guidance. Deep linking via `?open=`. Sources/Delivery/Schedule locked during active builds. Google Drive delivery temporarily disabled via `GOOGLE_DRIVE_DISABLED` flag (Kobo defaults to KOReader instead of disabled Drive)
 - Wireless sync (KOReader) — first-class delivery method (`"koreader"`). Per-user OPDS feed (`/api/opds/[token]/feed.xml`) + EPUB download proxy. Pull-based — build treats like `"local"` (skip deliver phase). Token auto-generated on method selection; device-specific setup instructions with external guide links
 - Feed validation runs as a Next.js API route (no external backend needed)
 - Old routes (`/sources`, `/delivery`, `/editions`) redirect to `/settings` or `/dashboard`

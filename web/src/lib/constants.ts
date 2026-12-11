@@ -13,6 +13,13 @@ export interface DeliveryMethodOption {
   description: string;
 }
 
+const WEB_READER_OPTION: DeliveryMethodOption = {
+  value: "web",
+  label: "Web Reader (Email Link)",
+  description:
+    "Morning email with a one-tap private link to read in your browser. Expires 24h after opening.",
+};
+
 export function getDeliveryMethodsForDevice(
   device: Device | null
 ): DeliveryMethodOption[] {
@@ -30,6 +37,7 @@ export function getDeliveryMethodsForDevice(
           label: "Download",
           description: "Download EPUB and transfer manually",
         },
+        WEB_READER_OPTION,
         {
           value: "google_drive",
           label: "Google Drive",
@@ -62,6 +70,7 @@ export function getDeliveryMethodsForDevice(
           label: "Email",
           description: "Send EPUB to an email address",
         },
+        WEB_READER_OPTION,
         {
           value: "local",
           label: "Download",
@@ -81,6 +90,7 @@ export function getDeliveryMethodsForDevice(
       ];
     default:
       return [
+        WEB_READER_OPTION,
         {
           value: "email",
           label: "Email",
@@ -127,19 +137,19 @@ export const DEVICES: { value: Device; label: string; description: string }[] =
       value: "kobo",
       label: "Kobo",
       description:
-        "Rakuten Kobo e-reader. Delivery via Google Drive, download, or wireless sync.",
+        "Rakuten Kobo e-reader. Delivery via wireless sync, download, or web reader.",
     },
     {
       value: "remarkable",
       label: "reMarkable",
       description:
-        "reMarkable paper tablet. Delivery via email, Google Drive, download, or wireless sync.",
+        "reMarkable paper tablet. Delivery via email, web reader, download, or wireless sync.",
     },
     {
       value: "other",
-      label: "Other",
+      label: "Phone, Tablet & Web",
       description:
-        "Any other e-reader or tablet. Delivery via email, Google Drive, or download.",
+        "Read in any browser on your phone, tablet, or computer, or send EPUBs to another e-reader.",
     },
   ];
 

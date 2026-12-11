@@ -153,4 +153,28 @@ describe("completeOnboarding", () => {
       })
     );
   });
+
+  it("accepts 'web' delivery method and auto-fills recipientEmail from user.email", async () => {
+    mockGetAuthUser.mockResolvedValue({
+      id: "auth-1",
+      email: "reader@example.com",
+    });
+    mockSelectResult.push({ id: "profile-1" });
+
+    const { completeOnboarding } = await import("@/actions/onboarding");
+    await completeOnboarding({
+      ...ONBOARDING_DATA,
+      device: "other",
+      deliveryMethod: "web",
+      recipientEmail: "",
+    });
+
+    expect(mockUpdateSet).toHaveBeenCalledWith(
+      expect.objectContaining({
+        device: "other",
+        deliveryMethod: "web",
+        recipientEmail: "reader@example.com",
+      })
+    );
+  });
 });

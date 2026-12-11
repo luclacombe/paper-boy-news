@@ -28,7 +28,7 @@ export function DeviceCard({
       )}
     >
       <DeviceIcon device={device} className="h-[60px] w-[45px]" />
-      <span className="small-caps font-headline text-sm font-bold text-ink">
+      <span className="small-caps text-center font-headline text-sm font-bold text-ink">
         {label}
       </span>
     </button>

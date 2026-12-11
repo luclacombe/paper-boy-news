@@ -1704,11 +1704,259 @@ class TestBuildForUserEmptyEdition:
         )
 
 
-# ─── KOReader delivery message ───────────────────────────────────────
+# ─── Web edition build & delivery ────────────────────────────────────
 
 
-class TestKOReaderDeliveryMessage:
-    """Verify KOReader builds record wireless sync message instead of download copy."""
+class TestWebEditionBuildAndDelivery:
+    """Verify delivery_method='web' across scheduled build, delivery, and on-demand."""
+
+    def _make_web_bundle(self):
+        from paper_boy.web_edition import WebEditionBundle
+
+        return WebEditionBundle(
+            content_json={
+                "version": 1,
+                "title": "Morning Digest",
+                "editionDate": "2026-05-10",
+                "articleCount": 2,
+                "sourceCount": 1,
+                "totalReadMinutes": 8,
+                "categories": [],
+            },
+            images=[
+                ("img_000.jpg", b"\xff\xd8\xffimage0"),
+                ("img_001.jpg", b"\xff\xd8\xffimage1"),
+            ],
+            article_urls=[
+                "https://example.com/article-1",
+                "https://example.com/article-2",
+            ],
+            estimated_read_min=8,
+        )
+
+    @patch("scripts.build_for_users.build_newspaper")
+    def test_web_build_skips_epub_uploads_web_bundle_and_stores_article_urls(
+        self, mock_build
+    ):
+        """Scheduled web build disables EPUB, uploads web images, upserts web_editions."""
+        bundle = self._make_web_bundle()
+        mock_section = MagicMock()
+        mock_section.name = "News"
+        art1 = MagicMock(title="Headline One", url="https://example.com/article-1")
+        art2 = MagicMock(title="Headline Two", url="https://example.com/article-2")
+        mock_section.articles = [art1, art2]
+
+        mock_result = MagicMock()
+        mock_result.epub_path = None
+        mock_result.total_articles = 2
+        mock_result.sections = [mock_section]
+        mock_result.article_urls = list(bundle.article_urls)
+        mock_result.web_edition = bundle
+        mock_result.feed_observations = []
+        mock_build.return_value = mock_result
+
+        sb = MagicMock()
+        # Recent article_urls query returns empty
+        sb.table.return_value.select.return_value.eq.return_value.in_.return_value.gte.return_value.execute.return_value = MagicMock(data=[])
+
+        prof = _make_profile(delivery_method="web", recipient_email="reader@example.com")
+        feeds = _make_feed_list()
+
+        _build_for_user(
+            sb, prof, feeds, "rec-web-1", date(2026, 5, 10),
+            record_delivery_method="web",
+        )
+
+        # build_newspaper called with build_epub_file=False, build_web_bundle=True
+        kwargs = mock_build.call_args.kwargs
+        assert kwargs["build_epub_file"] is False
+        assert kwargs["build_web_bundle"] is True
+
+        # Storage: uploaded to 'web-editions' bucket, NOT 'epubs'
+        bucket_names = [c[0][0] for c in sb.storage.from_.call_args_list]
+        assert "web-editions" in bucket_names
+        assert "epubs" not in bucket_names
+
+        upload_calls = sb.storage.from_("web-editions").upload.call_args_list
+        assert len(upload_calls) == 2
+        assert upload_calls[0][0][0] == "auth-1/rec-web-1/img_000.jpg"
+        assert upload_calls[0][0][1] == b"\xff\xd8\xffimage0"
+        assert upload_calls[0][0][2]["content-type"] == "image/jpeg"
+        assert upload_calls[1][0][0] == "auth-1/rec-web-1/img_001.jpg"
+
+        # Upserted into web_editions with 64-hex token and expires_at
+        upsert_call = sb.table("web_editions").upsert.call_args
+        assert upsert_call is not None
+        we_row = upsert_call[0][0]
+        assert we_row["delivery_id"] == "rec-web-1"
+        assert we_row["user_id"] == "user-1"
+        assert len(we_row["token"]) == 64
+        assert we_row["storage_prefix"] == "auth-1/rec-web-1"
+        assert we_row["image_paths"] == [
+            "auth-1/rec-web-1/img_000.jpg",
+            "auth-1/rec-web-1/img_001.jpg",
+        ]
+        assert we_row["content_json"] == bundle.content_json
+        assert "expires_at" in we_row
+
+        # delivery_history updated with status="built", epub_storage_path=None, article_urls
+        dh_update = sb.table("delivery_history").update.call_args[0][0]
+        assert dh_update["status"] == "built"
+        assert dh_update["epub_storage_path"] is None
+        assert dh_update["article_count"] == 2
+        assert dh_update["article_urls"] == [
+            "https://example.com/article-1",
+            "https://example.com/article-2",
+        ]
+
+    @patch("scripts.build_for_users.deliver_resend_web_link")
+    @patch("scripts.build_for_users.deliver")
+    def test_web_deliver_record_skips_epub_and_resolves_fallback_account_email(
+        self, mock_deliver, mock_web_deliver, monkeypatch
+    ):
+        """Web delivery does NOT require/download EPUB and falls back to auth email."""
+        monkeypatch.setenv("WEB_APP_URL", "https://www.paper-boy-news.com")
+        mock_web_deliver.return_value = "msg_web_123"
+
+        sb = MagicMock()
+        # web_editions lookup returns token + content_json
+        web_table = MagicMock()
+        web_table.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=[{
+                "token": "tok_secret_abc",
+                "content_json": {"totalReadMinutes": 11},
+            }]
+        )
+        dh_table = MagicMock()
+
+        def table_router(name):
+            if name == "web_editions":
+                return web_table
+            if name == "delivery_history":
+                return dh_table
+            return MagicMock()
+
+        sb.table.side_effect = table_router
+        sb.auth.admin.get_user_by_id.return_value = MagicMock(
+            user=MagicMock(email="account@example.com")
+        )
+
+        rec = _make_record(
+            id="rec-web-2",
+            status="built",
+            delivery_method="web",
+            epub_storage_path=None,
+            edition_date="2026-05-10",
+            article_count=6,
+            source_count=3,
+            sections=[{"name": "World", "headlines": ["H1"]}],
+        )
+        # recipient_email is empty — must fall back to auth account email
+        prof = _make_profile(delivery_method="web", recipient_email="")
+
+        _deliver_record(sb, rec, prof)
+
+        # No EPUB download and no legacy deliver() call
+        sb.storage.from_.assert_not_called()
+        mock_deliver.assert_not_called()
+
+        # deliver_resend_web_link called with correct URL, config, and metadata
+        mock_web_deliver.assert_called_once()
+        args, kwargs = mock_web_deliver.call_args
+        assert args[0] == "https://www.paper-boy-news.com/read/tok_secret_abc"
+        assert args[1].delivery.method == "web"
+        assert args[1].delivery.email.recipient == "account@example.com"
+        assert kwargs["article_count"] == 6
+        assert kwargs["source_count"] == 3
+        assert kwargs["estimated_read_min"] == 11
+        assert kwargs["sections"] == [{"name": "World", "headlines": ["H1"]}]
+        assert kwargs["idempotency_key"] == "rec-web-2"
+
+        # delivery_history marked delivered with web message + resend_message_id
+        dh_payload = dh_table.update.call_args[0][0]
+        assert dh_payload["status"] == "delivered"
+        assert dh_payload["delivery_message"] == "Emailed web edition link to account@example.com"
+        assert dh_payload["resend_message_id"] == "msg_web_123"
+
+    @patch("scripts.build_for_users._send_failure_notifications")
+    @patch("scripts.build_for_users.deliver_resend_web_link")
+    def test_web_deliver_missing_web_edition_marks_failed(
+        self, mock_web_deliver, mock_notify
+    ):
+        """Missing web_editions row marks delivery failed and notifies user."""
+        sb = MagicMock()
+        web_table = MagicMock()
+        web_table.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=[]
+        )
+        dh_table = MagicMock()
+
+        sb.table.side_effect = lambda name: web_table if name == "web_editions" else dh_table
+
+        rec = _make_record(id="rec-web-missing", status="built", delivery_method="web", epub_storage_path=None)
+        prof = _make_profile(delivery_method="web", recipient_email="reader@example.com")
+
+        _deliver_record(sb, rec, prof)
+
+        mock_web_deliver.assert_not_called()
+        dh_payload = dh_table.update.call_args[0][0]
+        assert dh_payload["status"] == "failed"
+        assert "web edition" in dh_payload["error_message"].lower()
+        mock_notify.assert_called_once()
+
+    @patch("scripts.build_for_users.deliver_resend_web_link")
+    @patch("scripts.build_for_users.build_newspaper")
+    @patch("scripts.build_for_users.get_supabase")
+    def test_on_demand_web_build_and_deliver(
+        self, mock_get_sb, mock_build, mock_web_deliver, monkeypatch
+    ):
+        """On-demand web build creates web_editions and immediately emails link."""
+        monkeypatch.setenv("WEB_APP_URL", "https://www.paper-boy-news.com")
+        mock_web_deliver.return_value = "msg_ondemand_web"
+
+        bundle = self._make_web_bundle()
+        mock_result = MagicMock()
+        mock_result.epub_path = None
+        mock_result.total_articles = 2
+        mock_result.sections = []
+        mock_result.article_urls = list(bundle.article_urls)
+        mock_result.web_edition = bundle
+        mock_result.feed_observations = []
+        mock_build.return_value = mock_result
+
+        sb = MagicMock()
+        mock_get_sb.return_value = sb
+        rec = _make_record(id="rec-web-od", delivery_method="web")
+        prof = _make_profile(delivery_method="web", recipient_email="od@example.com")
+        update_chain = _setup_sb_for_on_demand(sb, rec, prof)
+
+        build_and_deliver_for_record("rec-web-od")
+
+        mock_web_deliver.assert_called_once()
+        read_url = mock_web_deliver.call_args[0][0]
+        assert read_url.startswith("https://www.paper-boy-news.com/read/")
+
+        update_payload = update_chain.update.call_args[0][0]
+        assert update_payload["status"] == "delivered"
+        assert update_payload["epub_storage_path"] is None
+        assert update_payload["delivery_message"] == "Emailed web edition link to od@example.com"
+        assert update_payload["resend_message_id"] == "msg_ondemand_web"
+        assert update_payload["article_urls"] == bundle.article_urls
+
+    @patch("scripts.build_for_users._deliver_record")
+    @patch("scripts.build_for_users.get_supabase")
+    def test_on_demand_already_built_web_record_skips_to_delivery(
+        self, mock_get_sb, mock_deliver_record
+    ):
+        """Already-built web record (epub_storage_path=None) skips straight to delivery."""
+        sb = MagicMock()
+        mock_get_sb.return_value = sb
+        rec = _make_record(status="built", delivery_method="web", epub_storage_path=None)
+        prof = _make_profile(delivery_method="web")
+        _setup_sb_for_on_demand(sb, rec, prof)
+
+        build_and_deliver_for_record("record-1")
+        mock_deliver_record.assert_called_once_with(sb, rec, prof)
 
     @patch("scripts.build_for_users.build_newspaper")
     def test_koreader_build_sets_wireless_sync_message(self, mock_build, tmp_path):
@@ -1733,6 +1981,127 @@ class TestKOReaderDeliveryMessage:
         dh_update = sb.table("delivery_history").update.call_args[0][0]
         assert dh_update["status"] == "delivered"
         assert dh_update["delivery_message"] == "Available via wireless sync"
+
+    def test_generate_delivery_message_web_and_koreader(self):
+        """_generate_delivery_message returns accurate copy for web and koreader."""
+        from paper_boy.config import Config, DeliveryConfig, EmailConfig, NewspaperConfig
+
+        web_cfg = Config(
+            newspaper=NewspaperConfig(title="Test"),
+            feeds=[],
+            delivery=DeliveryConfig(
+                method="web",
+                email=EmailConfig(recipient="reader@example.com"),
+            ),
+        )
+        assert _generate_delivery_message(web_cfg) == "Emailed web edition link to reader@example.com"
+
+        ko_cfg = Config(
+            newspaper=NewspaperConfig(title="Test"),
+            feeds=[],
+            delivery=DeliveryConfig(method="koreader"),
+        )
+        assert _generate_delivery_message(ko_cfg) == "Available via wireless sync"
+
+
+# ─── cleanup_expired_editions ────────────────────────────────────────
+
+
+class TestCleanupExpiredEditions:
+    """Verify automatic storage cleanup for expired web editions and old EPUBs."""
+
+    def test_purges_expired_web_editions_deletes_old_tombstones_and_prunes_epubs(self):
+        from scripts.build_for_users import cleanup_expired_editions
+
+        sb = MagicMock()
+
+        # Step A: 2 expired web editions with 120 images total (tests chunking of 100!)
+        imgs_a = [f"auth-1/rec-a/img_{i:03d}.jpg" for i in range(60)]
+        imgs_b = [f"auth-2/rec-b/img_{i:03d}.jpg" for i in range(60)]
+        expired_web_rows = [
+            {"id": "we-1", "image_paths": imgs_a},
+            {"id": "we-2", "image_paths": imgs_b},
+        ]
+
+        # Step C: 2 old EPUBs (> 14 days)
+        old_epub_rows = [
+            {"id": "dh-1", "epub_storage_path": "auth-1/Old-1.epub"},
+            {"id": "dh-2", "epub_storage_path": "auth-2/Old-2.epub"},
+        ]
+
+        we_table = MagicMock()
+        we_table.select.return_value.is_.return_value.lt.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=expired_web_rows
+        )
+        we_table.delete.return_value.lt.return_value.execute.return_value = MagicMock(
+            data=[{"id": "we-ancient-1"}]
+        )
+
+        dh_table = MagicMock()
+        dh_table.select.return_value.not_.is_.return_value.lt.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=old_epub_rows
+        )
+
+        def table_router(name):
+            if name == "web_editions":
+                return we_table
+            if name == "delivery_history":
+                return dh_table
+            return MagicMock()
+
+        sb.table.side_effect = table_router
+
+        web_bucket = MagicMock()
+        epub_bucket = MagicMock()
+        sb.storage.from_.side_effect = lambda b: web_bucket if b == "web-editions" else epub_bucket
+
+        stats = cleanup_expired_editions(sb)
+
+        assert stats["web_editions_purged"] == 2
+        assert stats["web_images_removed"] == 120
+        assert stats["web_editions_deleted"] == 1
+        assert stats["epubs_removed"] == 2
+
+        # Step A: web-editions storage removed in chunks of 100 (100 + 20)
+        remove_calls = web_bucket.remove.call_args_list
+        assert len(remove_calls) == 2
+        assert len(remove_calls[0][0][0]) == 100
+        assert len(remove_calls[1][0][0]) == 20
+
+        # Step A: web_editions rows nulled out + purged_at stamped
+        we_update = we_table.update.call_args[0][0]
+        assert we_update["content_json"] is None
+        assert we_update["image_paths"] == []
+        assert we_update["purged_at"] is not None
+        we_table.update.return_value.in_.assert_called_once_with("id", ["we-1", "we-2"])
+
+        # Step B: hard-delete invoked with purged_at < cutoff
+        we_table.delete.return_value.lt.assert_called_once()
+        assert we_table.delete.return_value.lt.call_args[0][0] == "purged_at"
+
+        # Step C: old EPUBs removed from 'epubs' bucket and path nulled on delivery_history
+        epub_bucket.remove.assert_called_once_with([
+            "auth-1/Old-1.epub",
+            "auth-2/Old-2.epub",
+        ])
+        dh_update = dh_table.update.call_args[0][0]
+        assert dh_update == {"epub_storage_path": None}
+        dh_table.update.return_value.in_.assert_called_once_with("id", ["dh-1", "dh-2"])
+
+    @patch("scripts.build_for_users.cleanup_expired_editions")
+    @patch("scripts.build_for_users.get_supabase")
+    def test_build_mode_cleanup_invokes_cleanup(self, mock_get_sb, mock_cleanup, monkeypatch):
+        """BUILD_MODE=cleanup invokes cleanup_expired_editions directly."""
+        from scripts.build_for_users import main
+
+        monkeypatch.delenv("BUILD_RECORD_ID", raising=False)
+        monkeypatch.setenv("BUILD_MODE", "cleanup")
+        sb = MagicMock()
+        mock_get_sb.return_value = sb
+
+        main()
+
+        mock_cleanup.assert_called_once_with(sb)
 
 
 # ─── Self-healing delivery window ────────────────────────────────────
@@ -2114,19 +2483,21 @@ class TestFeedHealthEngine:
         assert len(calls) == 2
         assert m2["https://c.com/rss"]["articles_per_day"] == 4.0
 
+    @patch("scripts.build_for_users.cleanup_expired_editions")
     @patch("scripts.build_for_users.upsert_feed_stats")
     @patch("scripts.build_for_users.get_feed_observations")
     @patch("scripts.build_for_users.build_newspaper")
     @patch("scripts.build_for_users.get_supabase")
-    def test_run_build_all_batches_observations_once_including_empty_editions(
+    def test_run_build_all_batches_observations_once_including_empty_editions_and_cleans_up(
         self,
         mock_get_sb,
         mock_build,
         mock_get_obs,
         mock_upsert_stats,
+        mock_cleanup,
         tmp_path,
     ):
-        """run_build_all calls upsert_feed_stats ONCE after all users (including EmptyEditionError)."""
+        """run_build_all calls upsert_feed_stats ONCE after all users (including EmptyEditionError) and runs cleanup."""
         from datetime import datetime
         from zoneinfo import ZoneInfo
         from paper_boy.main import EmptyEditionError
@@ -2225,3 +2596,8 @@ class TestFeedHealthEngine:
             "https://example.com/feed1/rss",
             "https://example.com/feed2/rss",
         }
+
+        # Cleanup runs at the end of the build window
+        mock_cleanup.assert_called_once_with(sb)
+
+

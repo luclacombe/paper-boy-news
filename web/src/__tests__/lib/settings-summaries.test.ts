@@ -78,8 +78,21 @@ describe("getDeliverySummary", () => {
     );
   });
 
-  it("shows Other + Download", () => {
-    expect(getDeliverySummary("other", "local")).toBe("Other · Download");
+  it("shows Phone, Tablet & Web + Download for other/local", () => {
+    expect(getDeliverySummary("other", "local")).toBe(
+      "Phone, Tablet & Web · Download"
+    );
+  });
+
+  it("shows Web Reader for web delivery method on every device", () => {
+    expect(getDeliverySummary("other", "web")).toBe(
+      "Phone, Tablet & Web · Web Reader"
+    );
+    expect(getDeliverySummary("kobo", "web")).toBe("Kobo · Web Reader");
+    expect(getDeliverySummary("remarkable", "web")).toBe(
+      "reMarkable · Web Reader"
+    );
+    expect(getDeliverySummary("kindle", "web")).toBe("Kindle · Web Reader");
   });
 
   it("shows reMarkable + Email", () => {

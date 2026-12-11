@@ -14,7 +14,7 @@ const userConfigUpdateSchema = z.object({
   readingTime: z.string().regex(/^\d+\s+min$/),
   includeImages: z.boolean(),
   device: z.enum(["kobo", "kindle", "remarkable", "other"]),
-  deliveryMethod: z.enum(["local", "google_drive", "email", "koreader"]),
+  deliveryMethod: z.enum(["local", "google_drive", "email", "koreader", "web"]),
   googleDriveFolder: z.string().max(100),
   recipientEmail: z.union([z.string().email().max(254), z.literal("")]),
   deliveryTime: z.string().regex(/^\d{2}:\d{2}$/),

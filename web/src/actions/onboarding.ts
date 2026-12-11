@@ -12,6 +12,7 @@ const VALID_DELIVERY_METHODS: DeliveryMethod[] = [
   "google_drive",
   "email",
   "koreader",
+  "web",
 ];
 
 function validateOnboardingData(data: OnboardingData): void {
@@ -77,9 +78,13 @@ export async function completeOnboarding(
   const user = await getAuthUser();
   if (!user) throw new Error("Not authenticated");
 
-  // Auto-fill delivery email from auth email when delivery method is email
-  // but no recipient was provided (e.g. Google OAuth signup)
-  if (data.deliveryMethod === "email" && !data.recipientEmail && user.email) {
+  // Auto-fill delivery email from auth email when delivery method is email or web
+  // and no recipient was provided (e.g. Google OAuth signup or zero-setup Web Reader)
+  if (
+    (data.deliveryMethod === "email" || data.deliveryMethod === "web") &&
+    !data.recipientEmail &&
+    user.email
+  ) {
     data.recipientEmail = user.email;
   }
 

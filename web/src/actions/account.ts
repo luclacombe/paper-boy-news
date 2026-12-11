@@ -5,7 +5,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 import { createClient as createSupabaseClient } from "@supabase/supabase-js";
 import { db } from "@/db";
-import { userProfiles } from "@/db/schema";
+import { userProfiles, webEditions } from "@/db/schema";
 import { eq } from "drizzle-orm";
 
 export type AuthProvider = "google" | "email";
@@ -99,7 +99,29 @@ export async function deleteAccount(): Promise<{ success: true }> {
 
   const admin = createAdminClient();
 
-  // Step 1: Delete profile first (cascades to user_feeds + delivery_history)
+  // Step 0: Gather web edition image paths BEFORE deleting user_profiles
+  // (which cascades web_editions rows)
+  const webImagePaths: string[] = [];
+  try {
+    const editionRows = await db
+      .select({ imagePaths: webEditions.imagePaths })
+      .from(webEditions)
+      .where(eq(webEditions.userId, profile.id));
+
+    for (const row of editionRows) {
+      if (Array.isArray(row.imagePaths)) {
+        for (const p of row.imagePaths) {
+          if (typeof p === "string" && p.length > 0) {
+            webImagePaths.push(p);
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-blocking — proceed with profile & auth deletion
+  }
+
+  // Step 1: Delete profile first (cascades to user_feeds, delivery_history, web_editions)
   // This removes credentials (Google tokens) before anything else,
   // so a partial failure never leaves sensitive data orphaned.
   await db
@@ -118,6 +140,19 @@ export async function deleteAccount(): Promise<{ success: true }> {
     }
   } catch {
     // Storage cleanup failure should not block account deletion
+  }
+
+  if (webImagePaths.length > 0) {
+    try {
+      const CHUNK_SIZE = 100;
+      for (let i = 0; i < webImagePaths.length; i += CHUNK_SIZE) {
+        await admin.storage
+          .from("web-editions")
+          .remove(webImagePaths.slice(i, i + CHUNK_SIZE));
+      }
+    } catch {
+      // Storage cleanup failure should not block account deletion
+    }
   }
 
   // Step 3: Delete auth user last (if this fails, credentials are already gone)
