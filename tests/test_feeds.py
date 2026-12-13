@@ -3918,6 +3918,7 @@ class TestExtractWapoArticle:
         # Must not pull author avatar or interactive island text
         assert "author.png" not in html
         assert "wp-island" not in html
+        assert "2 min" not in html
 
     @patch("paper_boy.feeds._fetch_page")
     def test_ssr_omits_images_when_disabled(self, mock_fetch):
@@ -3948,6 +3949,121 @@ class TestExtractWapoArticle:
         url = "https://www.washingtonpost.com/politics/2026/12/13/any-story/"
 
         html = _extract_wapo_article(url, include_images=False)
+        assert html is not None
+        assert "washington" in html
+
+    @patch("paper_boy.feeds._fetch_page")
+    def test_ssr_html5_serialization_and_nested_skip_pruning(self, mock_fetch):
+        """Empty inline tags do not self-close, nested skip tags & inline imgs are pruned."""
+        page = f"""<!DOCTYPE html><html><body><main>
+        <article data-wapo-canonical-url="politics/2026/12/13/edge-case/">
+          <div class="meteredContent">
+            <p>Start <a name="top"></a>middle <i class="icon"></i><span>keep <button>Copy</button> tail</span> <a href="/politics/related/">related</a> <img src="https://img.example.com/inline.jpg"/> {self._LONG_PARA}</p>
+            <blockquote><p>Quoted line.</p><footer>— Attribution</footer><div><wp-island><button>Listen 2 min</button></wp-island></div></blockquote>
+          </div>
+        </article>
+        </main></body></html>"""
+        mock_fetch.return_value = page
+        url = "https://www.washingtonpost.com/politics/2026/12/13/edge-case/?utm_source=rss"
+
+        html = _extract_wapo_article(url, include_images=False)
+        assert html is not None
+        # No XML self-closing non-void inline tags
+        assert '<a name="top"/>' not in html
+        assert '<i class="icon"/>' not in html
+        # Nested skip tags and their text are stripped while preserving surrounding text
+        assert "Copy" not in html
+        assert "Attribution" not in html
+        assert "Listen 2 min" not in html
+        assert "keep" in html and "tail" in html
+        assert "Quoted line." in html
+        # Inline <img> stripped when include_images=False
+        assert "<img" not in html
+        # Relative internal link resolved against article URL
+        assert 'href="https://www.washingtonpost.com/politics/related/"' in html
+
+    @patch("paper_boy.feeds._fetch_page")
+    def test_ssr_does_not_hoist_trailing_or_author_figures(self, mock_fetch):
+        """Only <figure> before .meteredContent (and outside author lists) is a lead image."""
+        page = f"""<!DOCTYPE html><html><body><main>
+        <article data-wapo-canonical-url="https://www.washingtonpost.com/politics/2026/12/13/figs/">
+          <ul aria-label="Article authors">
+            <li><figure><img src="https://img.example.com/author-fig.jpg"/><figcaption>Author</figcaption></figure></li>
+          </ul>
+          <figure>
+            <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="https://img.example.com/lazy-lead.jpg" alt="Lead"/>
+            <figcaption>Real lead caption.<button>Expand</button></figcaption>
+          </figure>
+          <div class="meteredContent">
+            <p>{self._LONG_PARA}</p>
+            <figure><img src="https://img.example.com/lazy-lead.jpg"/><figcaption>Duplicate lead</figcaption></figure>
+          </div>
+          <div class="author-bio">
+            <figure><img src="https://img.example.com/trailing-promo.jpg"/><figcaption>Promo</figcaption></figure>
+          </div>
+        </article>
+        </main></body></html>"""
+        mock_fetch.return_value = page
+        url = "https://www.washingtonpost.com/politics/2026/12/13/figs/"
+
+        html = _extract_wapo_article(url, include_images=True)
+        assert html is not None
+        assert html.count("https://img.example.com/lazy-lead.jpg") == 1
+        assert "Real lead caption." in html
+        assert "Expand" not in html
+        assert "author-fig.jpg" not in html
+        assert "trailing-promo.jpg" not in html
+
+    @patch("paper_boy.feeds._fetch_page")
+    def test_ssr_nested_and_direct_metered_content_and_fallback_without_metered(self, mock_fetch):
+        """Nested .meteredContent does not duplicate; direct <p class=meteredContent> & no-metered fallback work."""
+        nested_page = f"""<!DOCTYPE html><html><body><main>
+        <article>
+          <aside><div class="meteredContent"><p>Sidebar promo text</p></div></aside>
+          <div class="meteredContent">
+            <div class="meteredContent"><p>Unique body sentence. {self._LONG_PARA}</p></div>
+          </div>
+        </article>
+        </main></body></html>"""
+        mock_fetch.return_value = nested_page
+        url = "https://www.washingtonpost.com/politics/2026/12/13/nested/"
+
+        html = _extract_wapo_article(url, include_images=False)
+        assert html is not None
+        assert html.count("Unique body sentence.") == 1
+        assert "Sidebar promo text" not in html
+
+        direct_p_page = f"""<!DOCTYPE html><html><body><main>
+        <article><p class="meteredContent">Direct metered paragraph. {self._LONG_PARA}</p></article>
+        </main></body></html>"""
+        mock_fetch.return_value = direct_p_page
+        html_direct = _extract_wapo_article(url, include_images=False)
+        assert html_direct is not None
+        assert "Direct metered paragraph." in html_direct
+
+        no_metered_page = f"""<!DOCTYPE html><html><body><main>
+        <article>
+          <ul aria-label="Article authors"><li>Reporter Name</li></ul>
+          <p>Fallback body without meteredContent. {self._LONG_PARA}</p>
+        </article>
+        </main></body></html>"""
+        mock_fetch.return_value = no_metered_page
+        html_fallback = _extract_wapo_article(url, include_images=False)
+        assert html_fallback is not None
+        assert "Fallback body without meteredContent." in html_fallback
+        assert "Reporter Name" not in html_fallback
+
+    @patch("paper_boy.feeds._fetch_page")
+    def test_malformed_next_data_falls_back_to_ssr(self, mock_fetch):
+        page = (
+            '<!DOCTYPE html><html><head><script id="__NEXT_DATA__">{invalid json</script></head>'
+            f'<body><main><article><div class="meteredContent"><p>{self._LONG_PARA}</p></div></article></main></body></html>'
+        )
+        mock_fetch.return_value = page
+        html = _extract_wapo_article(
+            "https://www.washingtonpost.com/politics/2026/12/13/fallback/",
+            include_images=False,
+        )
         assert html is not None
         assert "washington" in html
 
