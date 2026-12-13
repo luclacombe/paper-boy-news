@@ -25,6 +25,7 @@ from paper_boy.feeds import (
     _extract_article,
     _extract_article_content,
     _extract_bloomberg_article,
+    _extract_wapo_article,
     _extract_ft_articles,
     _fetch_bloomberg_section_stories,
     _fetch_bloomberg_bw_stories,
@@ -3817,3 +3818,138 @@ class TestReadingTimeBudgetHardening:
         result = apply_reading_time_budget([sec_a, sec_b], 6)
         a_r = next(s for s in result if s.name == "A")
         assert [a.title for a in a_r.articles] == ["A0", "A2_Fit"]
+
+
+# --- TestExtractWapoArticle ---
+
+
+class TestExtractWapoArticle:
+    """Tests for Washington Post extraction (__NEXT_DATA__ + render-engine SSR)."""
+
+    _LONG_PARA = " ".join(["washington"] * 180)
+    _OTHER_PARA = " ".join(["unrelated"] * 180)
+
+    def _make_next_data_page(self, content_elements: list[dict]) -> str:
+        payload = json.dumps(
+            {"props": {"pageProps": {"globalContent": {"content_elements": content_elements}}}}
+        )
+        return (
+            "<!DOCTYPE html><html><head>"
+            f'<script id="__NEXT_DATA__" type="application/json">{payload}</script>'
+            "</head><body></body></html>"
+        )
+
+    def _make_ssr_multi_article_page(self) -> str:
+        return f"""<!DOCTYPE html><html><body><main>
+        <article data-wapo-canonical-url="/world/2026/12/13/other-story/">
+          <h1>Other Story</h1>
+          <div class="meteredContent"><p>{self._OTHER_PARA}</p></div>
+        </article>
+        <article data-wapo-canonical-url="/politics/2026/12/13/target-story/">
+          <ul aria-label="Article authors">
+            <li><img src="https://example.com/author.png" alt=""/></li>
+          </ul>
+          <h1>Target Story</h1>
+          <div>
+            <figure>
+              <img src="https://www.washingtonpost.com/wp-apps/imrs.php?src=lead.jpg&amp;w=1440" alt=""/>
+              <figcaption>Lead photo caption. (Staff/WP)</figcaption>
+            </figure>
+          </div>
+          <wp-island name="listen"><script type="application/json">{{"id":"1"}}</script><button>2<!-- --> min</button></wp-island>
+          <div class="_abc meteredContent">
+            <p class="_p1">Opening paragraph with <a href="https://example.com/ref">a link</a> and {self._LONG_PARA}.</p>
+            <h2>Key Details</h2>
+            <ul><li>First point</li><li>Second point</li></ul>
+            <figure>
+              <img src="https://www.washingtonpost.com/wp-apps/imrs.php?src=inline.jpg&amp;w=1440" alt="Inline"/>
+              <figcaption>Inline chart caption.</figcaption>
+            </figure>
+            <p class="_p2">Closing paragraph with more analysis.</p>
+          </div>
+          <wp-ad-wrapper data-slotid="enterprise_2"></wp-ad-wrapper>
+        </article>
+        </main></body></html>"""
+
+    @patch("paper_boy.feeds._fetch_page")
+    def test_extracts_from_next_data(self, mock_fetch):
+        page = self._make_next_data_page(
+            [
+                {"type": "text", "content": self._LONG_PARA},
+                {"type": "header", "level": 2, "content": "Section Heading"},
+                {
+                    "type": "image",
+                    "url": "https://img.example.com/photo.jpg",
+                    "credits_caption_display": "Photo credit",
+                },
+            ]
+        )
+        mock_fetch.return_value = page
+
+        html = _extract_wapo_article(
+            "https://www.washingtonpost.com/politics/2026/12/13/standard-story/",
+            include_images=True,
+        )
+        assert html is not None
+        assert "washington" in html
+        assert "<h2>Section Heading</h2>" in html
+        assert "https://img.example.com/photo.jpg" in html
+        assert "Photo credit" in html
+
+    @patch("paper_boy.feeds._fetch_page")
+    def test_extracts_matching_article_from_ssr_multi_article_page(self, mock_fetch):
+        mock_fetch.return_value = self._make_ssr_multi_article_page()
+        url = "https://www.washingtonpost.com/politics/2026/12/13/target-story/"
+
+        html = _extract_wapo_article(url, include_images=True)
+        assert html is not None
+        # Must extract the matched article, NOT the first <article> on the page
+        assert "Opening paragraph" in html
+        assert "Closing paragraph" in html
+        assert "unrelated" not in html
+        # Preserves links, headings, lists, lead + inline figures
+        assert 'href="https://example.com/ref"' in html
+        assert "<h2>Key Details</h2>" in html
+        assert "<ul><li>First point</li><li>Second point</li></ul>" in html
+        assert "lead.jpg" in html
+        assert "Lead photo caption." in html
+        assert "inline.jpg" in html
+        assert "Inline chart caption." in html
+        # Must not pull author avatar or interactive island text
+        assert "author.png" not in html
+        assert "wp-island" not in html
+
+    @patch("paper_boy.feeds._fetch_page")
+    def test_ssr_omits_images_when_disabled(self, mock_fetch):
+        mock_fetch.return_value = self._make_ssr_multi_article_page()
+        url = "https://www.washingtonpost.com/politics/2026/12/13/target-story/"
+
+        html = _extract_wapo_article(url, include_images=False)
+        assert html is not None
+        assert "Opening paragraph" in html
+        assert "<img" not in html
+        assert "<figure" not in html
+
+    @patch("paper_boy.feeds._fetch_page")
+    def test_ssr_multi_article_returns_none_when_slug_not_matched(self, mock_fetch):
+        mock_fetch.return_value = self._make_ssr_multi_article_page()
+        url = "https://www.washingtonpost.com/politics/2026/12/13/missing-story/"
+
+        assert _extract_wapo_article(url, include_images=False) is None
+
+    @patch("paper_boy.feeds._fetch_page")
+    def test_ssr_single_article_fallback_without_canonical_attr(self, mock_fetch):
+        page = (
+            "<!DOCTYPE html><html><body><main><article>"
+            f'<div class="meteredContent"><p>{self._LONG_PARA}</p></div>'
+            "</article></main></body></html>"
+        )
+        mock_fetch.return_value = page
+        url = "https://www.washingtonpost.com/politics/2026/12/13/any-story/"
+
+        html = _extract_wapo_article(url, include_images=False)
+        assert html is not None
+        assert "washington" in html
+
+    def test_consecutive_failure_override_configured_for_wapo(self):
+        assert _CONSECUTIVE_FAILURE_OVERRIDES.get("feeds.washingtonpost.com", 0) >= 5

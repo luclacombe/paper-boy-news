@@ -53,8 +53,12 @@ _MAX_CONSECUTIVE_FAILURES = 3
 # Per-feed-domain overrides for consecutive failure threshold.
 # HN links to random external domains — failures are expected and don't
 # indicate a broken feed, so we tolerate more before aborting.
+# WaPo frequently places "The 7" news briefs at the top of RSS feeds; some
+# briefs are ~170-195 words (below MIN_CLEAN_WORDS=200), so tolerating 6
+# consecutive skips lets extraction reach full-length articles below them.
 _CONSECUTIVE_FAILURE_OVERRIDES: dict[str, int] = {
     "hnrss.org": 10,
+    "feeds.washingtonpost.com": 6,
 }
 
 # Domains where early strategies always fail — skip directly to the strategy
@@ -1585,23 +1589,79 @@ def _extract_article_content(
     return None
 
 
-def _extract_wapo_article(url: str, include_images: bool) -> str | None:
-    """Extract a Washington Post article via __NEXT_DATA__ JSON.
+_WAPO_SSR_SKIP_TAGS = frozenset(
+    {
+        "wp-island",
+        "wp-ad-wrapper",
+        "script",
+        "style",
+        "svg",
+        "button",
+        "nav",
+        "aside",
+        "form",
+        "iframe",
+        "header",
+        "footer",
+    }
+)
 
-    Fetches the page with Googlebot UA + Google referrer headers, then parses
-    the structured content from Next.js server-rendered data. This bypasses
-    TWP's paywall because Google's crawler is whitelisted.
-    Technique from Calibre's wash_post.recipe by unkn0wn.
-    """
-    page = _fetch_page(url, _GOOGLEBOT_USER_AGENT, _WAPO_HEADERS)
-    if not page:
+
+def _wapo_element_inner_html(el) -> str:
+    """Serialize an lxml element's inner HTML without outer wrapper attributes."""
+    from lxml import etree
+
+    parts: list[str] = []
+    if el.text:
+        parts.append(_html_mod.escape(el.text))
+    for child in el:
+        if not isinstance(child.tag, str):
+            if child.tail:
+                parts.append(_html_mod.escape(child.tail))
+            continue
+        if child.tag.lower() in _WAPO_SSR_SKIP_TAGS:
+            if child.tail:
+                parts.append(_html_mod.escape(child.tail))
+            continue
+        parts.append(etree.tostring(child, encoding="unicode"))
+    return "".join(parts).strip()
+
+
+def _wapo_extract_figure_html(
+    fig, base_url: str, seen_img_urls: set[str]
+) -> str | None:
+    """Convert an SSR <figure> element into clean <figure> HTML."""
+    imgs = fig.xpath(".//img[@src]")
+    if not imgs:
         return None
+    raw_src = (imgs[0].get("src") or "").strip()
+    if not raw_src:
+        return None
+    img_url = urljoin(base_url, raw_src)
+    if img_url in seen_img_urls or _should_skip_image(img_url):
+        return None
+    seen_img_urls.add(img_url)
 
+    alt = (imgs[0].get("alt") or "").strip()
+    cap_texts = fig.xpath(".//figcaption//text()")
+    caption = " ".join(" ".join(cap_texts).split())
+    cap_html = (
+        f"<figcaption>{_html_mod.escape(caption)}</figcaption>"
+        if caption
+        else ""
+    )
+    return (
+        f'<figure><img src="{_html_mod.escape(img_url, quote=True)}" '
+        f'alt="{_html_mod.escape(alt, quote=True)}"/>{cap_html}</figure>'
+    )
+
+
+def _parse_wapo_next_data(page: str, include_images: bool) -> str | None:
+    """Parse Washington Post article content from Next.js __NEXT_DATA__ JSON."""
     m = re.search(
         r'<script\s+id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.DOTALL
     )
     if not m:
-        logger.debug("No __NEXT_DATA__ in WaPo page: %s", url)
         return None
 
     try:
@@ -1609,8 +1669,7 @@ def _extract_wapo_article(url: str, include_images: bool) -> str | None:
         gc = data.get("props", {}).get("pageProps", {}).get("globalContent", {})
         if not gc:
             return None
-    except (json.JSONDecodeError, KeyError):
-        logger.debug("Failed to parse WaPo __NEXT_DATA__: %s", url)
+    except (json.JSONDecodeError, KeyError, AttributeError):
         return None
 
     parts: list[str] = []
@@ -1640,8 +1699,146 @@ def _extract_wapo_article(url: str, include_images: bool) -> str | None:
                     f"<figcaption>{caption}</figcaption></figure>"
                 )
 
-    body = "\n".join(parts)
-    if _count_words(body) < MIN_ARTICLE_WORDS:
+    return "\n".join(parts) if parts else None
+
+
+def _parse_wapo_ssr_html(
+    page: str, url: str, include_images: bool
+) -> str | None:
+    """Parse Washington Post article content from render-engine SSR HTML.
+
+    WaPo's newer render-engine template (used by "The 7" briefs and migrating
+    article templates) omits ``__NEXT_DATA__`` and server-renders one or more
+    ``<article data-wapo-canonical-url="...">`` elements with article text
+    inside ``.meteredContent``.
+    """
+    from lxml import html as lxml_html
+
+    try:
+        doc = lxml_html.fromstring(page)
+    except Exception:
+        return None
+
+    articles = doc.xpath("//article")
+    if not articles:
+        return None
+
+    target_path = urlparse(url).path.rstrip("/")
+    target_article = None
+    for art in articles:
+        canon = (art.get("data-wapo-canonical-url") or "").strip()
+        if canon and urlparse(canon).path.rstrip("/") == target_path:
+            target_article = art
+            break
+
+    # Fall back to single <article> only when there is no ambiguity (never pick
+    # an unrelated story from a multi-article feed page).
+    if target_article is None:
+        if len(articles) == 1:
+            target_article = articles[0]
+        else:
+            return None
+
+    metered_blocks = target_article.xpath(
+        './/*[contains(concat(" ", normalize-space(@class), " "), " meteredContent ")]'
+    )
+    parts: list[str] = []
+    seen_img_urls: set[str] = set()
+
+    # Lead figure sits above .meteredContent inside the matched <article>.
+    if include_images and metered_blocks:
+        metered_set = set(metered_blocks)
+        for fig in target_article.xpath(".//figure"):
+            # Skip figures inside .meteredContent (emitted inline in order below)
+            # or inside skipped interactive/ad containers.
+            anc = fig.getparent()
+            inside_metered_or_skipped = False
+            while anc is not None and anc is not target_article:
+                if anc in metered_set or (
+                    isinstance(anc.tag, str)
+                    and anc.tag.lower() in _WAPO_SSR_SKIP_TAGS
+                ):
+                    inside_metered_or_skipped = True
+                    break
+                anc = anc.getparent()
+            if inside_metered_or_skipped:
+                continue
+            fig_html = _wapo_extract_figure_html(fig, url, seen_img_urls)
+            if fig_html:
+                parts.append(fig_html)
+
+    def _collect_elements(container) -> None:
+        for child in container:
+            if not isinstance(child.tag, str):
+                continue
+            tag = child.tag.lower()
+            if tag in _WAPO_SSR_SKIP_TAGS:
+                continue
+            if tag == "p":
+                inner = _wapo_element_inner_html(child)
+                if inner:
+                    parts.append(f"<p>{inner}</p>")
+            elif tag in ("h2", "h3", "h4"):
+                inner = _wapo_element_inner_html(child)
+                if inner:
+                    parts.append(f"<{tag}>{inner}</{tag}>")
+            elif tag in ("ul", "ol"):
+                aria = (child.get("aria-label") or "").lower()
+                if "author" in aria:
+                    continue
+                items = "".join(
+                    f"<li>{inner}</li>"
+                    for li in child.xpath("./li")
+                    if (inner := _wapo_element_inner_html(li))
+                )
+                if items:
+                    parts.append(f"<{tag}>{items}</{tag}>")
+            elif tag == "blockquote":
+                inner = _wapo_element_inner_html(child)
+                if inner:
+                    parts.append(f"<blockquote>{inner}</blockquote>")
+            elif tag == "figure":
+                if include_images:
+                    fig_html = _wapo_extract_figure_html(
+                        child, url, seen_img_urls
+                    )
+                    if fig_html:
+                        parts.append(fig_html)
+            elif tag in ("div", "section", "main"):
+                _collect_elements(child)
+
+    if metered_blocks:
+        for block in metered_blocks:
+            _collect_elements(block)
+    else:
+        _collect_elements(target_article)
+
+    return "\n".join(parts) if parts else None
+
+
+def _extract_wapo_article(url: str, include_images: bool) -> str | None:
+    """Extract a Washington Post article via __NEXT_DATA__ JSON or SSR HTML.
+
+    Fetches the page with Googlebot UA + Google referrer headers (bypasses
+    TWP's paywall because Google's crawler is whitelisted). Standard pages
+    embed structured content in Next.js ``__NEXT_DATA__`` JSON; newer
+    render-engine SSR pages (e.g. "The 7" briefs) omit ``__NEXT_DATA__`` and
+    render ``<article data-wapo-canonical-url="...">`` blocks with body text
+    inside ``.meteredContent``.
+    Technique from Calibre's wash_post.recipe by unkn0wn.
+    """
+    page = _fetch_page(url, _GOOGLEBOT_USER_AGENT, _WAPO_HEADERS)
+    if not page:
+        return None
+
+    body = _parse_wapo_next_data(page, include_images)
+    if not body or _count_words(body) < MIN_ARTICLE_WORDS:
+        logger.debug(
+            "No usable __NEXT_DATA__ in WaPo page, trying SSR HTML: %s", url
+        )
+        body = _parse_wapo_ssr_html(page, url, include_images)
+
+    if not body or _count_words(body) < MIN_ARTICLE_WORDS:
         return None
     return _normalize_html(body)
 
