@@ -82,7 +82,7 @@ src/
 │   ├── feed-chip-grid.tsx    # Chip grid with category/frequency filter bar, groupMode controlled by parent
 │   └── *.tsx          # Shared components (device-card, edition-card, etc.)
 ├── data/
-│   └── feed-catalog.yaml  # Curated feed catalog (72 feeds, 18 categories, 3 bundles of 5 feeds each)
+│   └── feed-catalog.yaml  # Curated feed catalog (71 feeds, 18 categories, 3 bundles of 5 feeds each)
 ├── db/
 │   ├── index.ts       # Drizzle client (postgres-js driver)
 │   ├── schema.ts      # 5 tables: user_profiles, user_feeds, delivery_history, feed_stats, web_editions
