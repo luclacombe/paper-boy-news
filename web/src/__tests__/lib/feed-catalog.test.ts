@@ -83,8 +83,12 @@ describe("feed catalog integrity", () => {
       "punch",
       "aeon",
       "colossal",
+      "guardian-opinion",
     ]) {
       expect(allFeeds.has(id), `expected catalog feed "${id}"`).toBe(true);
+    }
+    for (const removedId of ["nature-news", "project-syndicate"]) {
+      expect(allFeeds.has(removedId), `removed feed "${removedId}" should not be in catalog`).toBe(false);
     }
   });
 });
